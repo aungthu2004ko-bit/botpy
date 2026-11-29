@@ -336,7 +336,8 @@ async def _init_db_once():
                 file_id TEXT,
                 rarity TEXT,
                 collection TEXT,
-                is_locked BOOLEAN DEFAULT FALSE
+                is_locked BOOLEAN DEFAULT FALSE,
+                drop_catches INT NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS user_cards (
                 user_id BIGINT,
@@ -474,6 +475,7 @@ async def _init_db_once():
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS rarity TEXT;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS collection TEXT;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;")
+            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS drop_catches INT NOT NULL DEFAULT 0;")
         except Exception:
             pass
 
@@ -600,7 +602,9 @@ async def init_db():
 
 
 def get_rarity_emoji(r):
-    if r == 'Beyond':
+    if r == 'Monster':
+        return "🧪"
+    elif r == 'Beyond':
         return "♠"
     elif r == 'Raiden':
         return "📓"
@@ -627,6 +631,8 @@ def get_rarity_display(r):
         if r == 'Beyond':
             return f"{r_emoji} Beyond"
         return r_emoji
+    if r == 'Monster':
+        return f"🧪Monster🧪"
     return f"{r_emoji} {r}"
 
 # Rarity probabilities used only by /pre and /kbox.
@@ -729,7 +735,7 @@ async def check_and_auto_lock_card(conn, card_id):
     card_info = await conn.fetchrow("SELECT rarity, is_locked FROM cards WHERE card_id = $1", card_id)
     if card_info and not card_info['is_locked']:
         rarity = card_info['rarity']
-        lock_limit = 20 if rarity == 'Raiden' else (30 if rarity == 'Kryora' else None)
+        lock_limit = 15 if rarity == 'Monster' else (20 if rarity == 'Raiden' else (30 if rarity == 'Kryora' else None))
         if lock_limit is not None:
             total_copies = await conn.fetchval(
                 "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1", card_id
@@ -951,14 +957,16 @@ async def get_weighted_random_card(conn):
     # Regular drops include Raiden and all other normal rarities, but never Beyond or Birthday Special.
     all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE AND rarity NOT IN ('Birthday Special', 'Beyond')")
     if not all_cards:
-        all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE rarity NOT IN ('Birthday Special', 'Beyond') AND (rarity != 'Raiden' OR is_locked = FALSE)")
+        all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE rarity NOT IN ('Birthday Special', 'Beyond') AND (rarity != 'Raiden' OR is_locked = FALSE) AND (rarity != 'Monster' OR is_locked = FALSE)")
         if not all_cards:
             return None
     
     weights = []
     for c in all_cards:
         r = c.get('rarity', 'Ten')
-        if r == 'Yugen':
+        if r == 'Monster':
+            weights.append(0.25)
+        elif r == 'Yugen':
             weights.append(1)
         elif r == 'Shinsei':
             weights.append(10)
@@ -1352,6 +1360,28 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_reply_text(update.effective_message, "❌ Invalid User ID.")
 
 @restricted_command
+async def unadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    if len(context.args) != 1:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /unadmin [user_id]")
+    try:
+        target_id = int(context.args[0])
+    except ValueError:
+        return await _safe_reply_text(msg, "❌ Invalid User ID.")
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT is_card_admin FROM users WHERE user_id = $1", target_id
+        )
+        if not row or not row["is_card_admin"]:
+            return await _safe_reply_text(msg, f"❌ User ID <code>{target_id}</code> is not a Card Admin.", parse_mode="HTML")
+        await conn.execute(
+            "UPDATE users SET is_card_admin = FALSE WHERE user_id = $1", target_id
+        )
+    return await _safe_reply_text(msg, f"✅ User ID <code>{target_id}</code> has been removed from Card Admins.", parse_mode="HTML")
+
 
 @restricted_command
 async def got_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1446,7 +1476,7 @@ async def lock_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
 async def send_character_spawn(context, chat_id, card, reply_to_message_id=None, quiz_passed=False):
-    high_rarities = {"Kryora", "Shinsei", "Raiden", "Yugen"}
+    high_rarities = {"Monster", "Kryora", "Shinsei", "Raiden", "Yugen"}
     if card.get('rarity') in high_rarities and not quiz_passed:
         correct = random.randint(1, 4)
         buttons = [[
@@ -1554,10 +1584,10 @@ async def spw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await _safe_reply_text(msg, f"❌ Card ID <code>{target_id}</code> not found in database.", parse_mode='HTML')
             if card.get('rarity') in ('Beyond', 'Birthday Special'):
                 return await _safe_reply_text(msg, "❌ Admin-only cards cannot be spawned as normal drops.")
-            if card.get('rarity') == 'Raiden' and card.get('is_locked'):
-                return await _safe_reply_text(msg, "🔒 This Raiden card is auto-locked and cannot drop again.")
+            if card.get('rarity') in ('Raiden', 'Monster') and card.get('is_locked'):
+                return await _safe_reply_text(msg, f"🔒 This {card.get('rarity')} card is auto-locked and cannot drop again.")
         else:
-            cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection FROM cards WHERE rarity NOT IN ('Birthday Special','Beyond') AND (rarity != 'Raiden' OR is_locked = FALSE)")
+            cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection FROM cards WHERE rarity NOT IN ('Birthday Special','Beyond') AND (rarity != 'Raiden' OR is_locked = FALSE) AND (rarity != 'Monster' OR is_locked = FALSE)")
             if not cards:
                 return await _safe_reply_text(msg, "❌ No cards available in database!")
             card = random.choice(cards)
@@ -1989,16 +2019,17 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 2. /k [user_id] [amount] - Add/remove Kachi
 3. /kcreset [amount] - Reset all users' Kachi balance to specified amount
 4. /addadmin [user_id] - Add Card Admin
-5. /got [card_id] - Get card directly to your inventory (Admin only)
-6. /add - Add new card (reply to media) / /add [user_id] for Birthday Special / Beyond card
-7. /unlock [card_id/all] - Unlock Yugen, locked card, or all cards
-8. /lock [card_id/all] - Lock card or all cards
-9. /spw [card_id] - Spawn random card or specific card
-10. /del [card_id_or_name] - Delete card by ID or Name
-11. /cardlist - View all cards
-12. /seelock - View Yugen cards lock status and drops (Admin only)
-13. /glist - View groups list
-14. /stats - View stats
+5. /unadmin [user_id] - Remove Card Admin
+6. /got [card_id] - Get card directly to your inventory (Admin only)
+7. /add - Add new card (reply to media) / /add [user_id] for Birthday Special / Beyond card
+8. /unlock [card_id/all] - Unlock Yugen, locked card, or all cards
+9. /lock [card_id/all] - Lock card or all cards
+10. /spw [card_id] - Spawn random card or specific card
+11. /del [card_id_or_name] - Delete card by ID or Name
+12. /cardlist - View all cards
+13. /seelock - View Yugen cards lock status and drops (Admin only)
+14. /glist - View groups list
+15. /stats - View stats
 15. /broadcast - Broadcast message
 16. /check [user_id] - Check user profile info
 17. /mute [id] [time] [reason] - Mute user from bot usage
@@ -2170,6 +2201,7 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     rarity_order = [
         ("Beyond", "♠", "BEYOND"),
+        ("Monster", "🧪", "MONSTER"),
         ("Birthday Special", "🎀", "BIRTHDAY"),
         ("Raiden", "📓", "RAIDEN"),
         ("Kryora", "🦠", "KRYORA"),
@@ -3171,8 +3203,9 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user.id, json.dumps(pending_card_adds[user.id], ensure_ascii=False)
         )
 
-    # Other Card Admins can only add up to Kryora
+    # Card Admins may also add Monster; Beyond, Raiden and Birthday Special remain Bot Admin-only.
     keyboard_rows = [
+        [InlineKeyboardButton("🧪Monster🧪", callback_data=f"addrarity_{user.id}_Monster", style="primary")],
         [InlineKeyboardButton("🎐 Yugen", callback_data=f"addrarity_{user.id}_Yugen", style="primary")],
         [
             InlineKeyboardButton("🧬 Shinsei", callback_data=f"addrarity_{user.id}_Shinsei", style="primary"),
@@ -3311,7 +3344,7 @@ async def import_forwarded_card_log(update: Update, context: ContextTypes.DEFAUL
         collection = random.choice(collections_list)
 
     rarity = None
-    for candidate in ("Birthday Special", "Beyond", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"):
+    for candidate in ("Birthday Special", "Beyond", "Monster", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"):
         if candidate.lower() in rarity_line.lower():
             rarity = candidate
             break
@@ -3641,7 +3674,7 @@ async def edit_card_rarity_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
     if not card:
         return await _safe_reply_text(update.effective_message, f"❌ Card ID {html.escape(card_id)} မတွေ့ပါ။")
     rarities = [
-        ("Beyond", "♠"), ("Birthday Special", "🎀"), ("Raiden", "📓"),
+        ("Beyond", "♠"), ("Monster", "🧪"), ("Birthday Special", "🎀"), ("Raiden", "📓"),
         ("Kryora", "🦠"), ("Yugen", "🎐"), ("Shinsei", "🧬"),
         ("Kiwami", "🪞"), ("Kami", "✨"), ("Hoshi", "⚜️"), ("Ten", "💮")
     ]
@@ -4990,6 +5023,8 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if r == 'Beyond':
         coin_value = "280000-300000"
+    elif r == 'Monster':
+        coin_value = "Not Set"
     elif r == 'Birthday Special':
         coin_value = "8000-10000"
     elif r == 'Raiden':
@@ -5956,7 +5991,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await query.answer("ဒီလုပ်ဆောင်ချက်ကို Bot Admin ပဲ အသုံးပြုနိုင်ပါတယ်။", show_alert=True)
         payload = query.data[len("editrarity_"):]
         card_id, rarity = payload.rsplit("_", 1)
-        allowed = {"Beyond", "Birthday Special", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"}
+        allowed = {"Beyond", "Monster", "Birthday Special", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"}
         if rarity not in allowed:
             return await query.answer("Rarity မမှန်ပါ။", show_alert=True)
         async with db_pool.acquire() as conn:
@@ -6826,7 +6861,7 @@ Reply to a user's message and use:
 
         if user.id != allowed_uid:
             return await query.answer("❌ Not for you.", show_alert=True)
-        if rarity in ("Beyond", "Birthday Special") and user.id != ADMIN_ID:
+        if rarity in ("Beyond", "Raiden", "Birthday Special") and user.id != ADMIN_ID:
             return await query.answer("❌ Only the Bot Admin can add this rarity.", show_alert=True)
 
         card_info = None
@@ -6930,7 +6965,7 @@ Reply to a user's message and use:
                 if is_card_admin and user.id != ADMIN_ID:
                     await conn.execute("INSERT INTO card_add_activity (user_id, card_id) VALUES ($1, $2)", user.id, card_id)
 
-                added_reward_coins = 50 if rarity in ["Hoshi", "Ten"] else (80 if rarity in ["Kiwami", "Kami"] else (120 if rarity in ['Shinsei', 'Yugen', 'Kryora'] else 150))
+                added_reward_coins = 500
 
                 if is_card_admin and user.id != ADMIN_ID:
                     await conn.execute("""
@@ -7154,7 +7189,7 @@ DOT_COMMANDS = {
     "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd,
     "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
     "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
-    "k": reveal_spawn_name, "addadmin": addadmin_cmd, "got": got_card_cmd,
+    "k": reveal_spawn_name, "addadmin": addadmin_cmd, "unadmin": unadmin_cmd, "got": got_card_cmd,
     "add": add_card_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
     "lock": lock_card_cmd, "spw": spw_cmd, "tg": tg_start_cmd,
     "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
@@ -7244,6 +7279,7 @@ def main():
     app.add_handler(CommandHandler("code", create_redeem_code_cmd))
     app.add_handler(CommandHandler("k", reveal_spawn_name))
     app.add_handler(CommandHandler("addadmin", addadmin_cmd))
+    app.add_handler(CommandHandler("unadmin", unadmin_cmd))
     app.add_handler(CommandHandler("got", got_card_cmd))
     app.add_handler(CommandHandler("add", add_card_cmd))
     app.add_handler(CommandHandler("cad", cad_cmd))
