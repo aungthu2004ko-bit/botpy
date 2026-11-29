@@ -1290,13 +1290,13 @@ async def kdaily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML"
                 )
 
-            new_coins = current_coins + 2000
+            new_coins = current_coins + 5000
             await conn.execute("UPDATE users SET coins = $1, last_kdaily = $2 WHERE user_id = $3", new_coins, now, user.id)
 
     await _safe_reply_text(msg, 
         f"🎁 Daily Kachi Claimed Successfully!\n\n"
         f"👤 User: {get_mention(user.id, display_name)}\n"
-        f"💎 Reward: +2000 Kachi 🩸\n"
+        f"💎 Reward: +5000 Kachi 🩸\n"
         f"💰 Total Balance: {new_coins} Kachi\n\n"
         f"<i>ကျေးဇူးတင်ပါတယ်! မနက်ဖြန်လည်း ထပ်မံလာရောက် ထုတ်ယူနိုင်ပါပြီ ✨</i>",
         parse_mode="HTML"
@@ -1590,11 +1590,13 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                         # Match the typed name against every live spawn before falling back to newest.
                         drop = next(
-                            (r for r in rows if normalize_character_answer(r['card_name']) == requested),
-                            rows[0] if rows else None
+                            (r for r in rows if normalize_character_answer(r['card_name']) == requested
+                             or (len(requested.split()) == 1 and
+                                 normalize_character_answer(r['card_name']).split()[:1] == [requested])),
+                            None
                         )
-                        # If another user just won this same spawn, tell the late catcher
-                        # who got it instead of silently returning or saying no spawn exists.
+                        # Check a matching already-claimed spawn before falling back to
+                        # another active spawn, so late guessers always see the winner.
                         if not drop:
                             claimed_rows = await conn.fetch(
                                 """SELECT * FROM active_card_drops
@@ -1609,6 +1611,8 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                      normalize_character_answer(r['card_name']).split()[:1] == [requested])),
                                 None
                             )
+                        if not drop and rows:
+                            drop = rows[0]
 
                 # Remember whether this is a database-backed drop before local fallback.
                 drop_from_db = drop is not None
@@ -1621,11 +1625,24 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         and d.get('winner_id') is None and d.get('expires_at', 0) > now
                     ]
                     if local_items:
-                        mid, local = next(
+                        matched_local = next(
                             ((mid, d) for mid, d in reversed(local_items)
-                             if normalize_character_answer(d['card'].get('name', '')) == requested),
-                            local_items[-1]
+                             if normalize_character_answer(d['card'].get('name', '')) == requested
+                             or (len(requested.split()) == 1 and
+                                 normalize_character_answer(d['card'].get('name', '')).split()[:1] == [requested])),
+                            None
                         )
+                        if matched_local is None:
+                            local_claims = [
+                                (mid, d) for mid, d in active_card_drops.items()
+                                if d.get('chat_id') == chat.id and d.get('winner_id') is not None
+                                and d.get('expires_at', 0) > now
+                                and (normalize_character_answer(d.get('card', {}).get('name', '')) == requested
+                                     or (len(requested.split()) == 1 and
+                                         normalize_character_answer(d.get('card', {}).get('name', '')).split()[:1] == [requested]))
+                            ]
+                            matched_local = max(local_claims, key=lambda item: item[0]) if local_claims else local_items[-1]
+                        mid, local = matched_local
                         c = local['card']
                         drop = {
                             'chat_id': chat.id, 'message_id': mid,
@@ -1673,7 +1690,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return
                 if drop['winner_id'] is not None:
                     winner = get_mention(drop['winner_id'], drop['winner_name'] or 'Winner')
-                    return await _safe_reply_text(msg, f'🏆 ကတ်ရသူ - {winner}', parse_mode='HTML')
+                    return await _safe_reply_text(msg, f'🏆 ကဒ်ရသူ - {winner}', parse_mode='HTML')
                 if drop['ended'] or float(drop['expires_at']) <= now:
                     return
 
@@ -2634,10 +2651,14 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         lines = [f"🏆 DAILY TOP 10", f"📅 {today.strftime('%d %b %Y')}", "", "Daily Catchers", "━━━━━━━━━━━━━━━━━━"]
         medals = ["🥇", "🥈", "🥉"]
+        rewards = [20000, 15000, 10000, 5000, 5000, 5000, 5000, 5000, 5000, 5000]
         if rows:
             for rank, row in enumerate(rows, 1):
                 prefix = medals[rank - 1] if rank <= 3 else f"{rank}."
-                lines.append(f"{prefix} {get_mention(row['user_id'], row['name'])} — {row['total_catches']} catches")
+                lines.append(
+                    f"{prefix} {get_mention(row['user_id'], row['name'])} — "
+                    f"{row['total_catches']} catches — 🎁 {rewards[rank - 1]:,} Kachi"
+                )
         else:
             lines.append("ဒီနေ့ ကတ်ကောက်ထားသူ မရှိသေးပါ။")
         lines.extend(["", "📌 အလိုအလျောက်ကျလာတဲ့ ကတ်ကို အောင်မြင်စွာ ကောက်ယူသူများသာ ပါဝင်ပါတယ်။", "/pre နဲ့ /kbox ကတ်တွေ မပါဝင်ပါ။"])
@@ -2684,8 +2705,10 @@ async def reveal_spawn_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not replied or replied.message_id not in active_card_drops:
         return await _safe_reply_text(msg, "Reply to an active spawned card with .k or /k to reveal its name.")
     drop = active_card_drops[replied.message_id]
-    if drop['ended'] or time.time() >= drop['expires_at']:
-        return
+    if time.time() >= drop['expires_at']:
+        return await _safe_reply_text(msg, '⌛ ဒီကဒ်ရဲ့အချိန်ကုန်သွားပါပြီ။')
+    # Keep revealing the name after another user has claimed it, so late guessers
+    # can submit the name and receive the winner mention from /mm.
     pending_catch_targets[(msg.chat_id, update.effective_user.id)] = replied.message_id
     claim_command = f"/mm {drop['card']['name']}"
     display_command = f"/mm {_plain_text(html.escape(drop['card']['name']))}"
@@ -7009,6 +7032,52 @@ async def application_error_handler(update: object, context: ContextTypes.DEFAUL
     )
 
 
+
+# Accept the same bot commands with either /command or .command prefixes.
+DOT_COMMANDS = {
+    "start": start_cmd, "pre": pre_cmd, "kc": check_kc_cmd,
+    "kprofile": kprofile_cmd, "khmode": khmode_cmd, "resethmode": resethmode_cmd,
+    "mm": mm_cmd, "kname": kname_cmd, "kachi": kachi_cmd, "myre": myre_cmd,
+    "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "kbox": kbox_cmd,
+    "kdaily": kdaily_cmd, "set": set_card_cmd, "edit": edit_card_rarity_cmd,
+    "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
+    "card": card_detail_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
+    "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
+    "kclist": kclist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
+    "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd,
+    "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
+    "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
+    "k": reveal_spawn_name, "addadmin": addadmin_cmd, "got": got_card_cmd,
+    "add": add_card_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
+    "lock": lock_card_cmd, "spw": spw_cmd, "tg": tg_start_cmd,
+    "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
+    "reset3x": reset3x_cmd, "fixcard": ttcard_cmd, "ttcard": ttcard_cmd,
+    "mute": mute_cmd, "ban": ban_cmd, "umute": umute_cmd, "unban": unban_cmd,
+}
+
+async def dot_command_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    if not msg or not msg.text:
+        return
+    match = re.match(r"^\.([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?(?:\s+(.*))?$", msg.text.strip(), re.DOTALL)
+    if not match:
+        return
+    command, target_bot, raw_args = match.groups()
+    if target_bot:
+        me = await context.bot.get_me()
+        if target_bot.casefold() != (me.username or "").casefold():
+            return
+    callback = DOT_COMMANDS.get(command.casefold())
+    if callback is None:
+        return
+    previous_args = getattr(context, "args", None)
+    context.args = raw_args.split() if raw_args else []
+    try:
+        return await callback(update, context)
+    finally:
+        context.args = previous_args
+
+
 def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN is missing. Set it in Railway Variables.")
@@ -7092,6 +7161,7 @@ def main():
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), import_character_catcher_forward), group=1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), import_forwarded_card_log), group=1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND), tg_bet_amount_handler), group=-1)
+    app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND) & filters.Regex(r"^\.[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\s|$)"), dot_command_router), group=0)
     app.add_handler(MessageHandler(filters.ALL & (~filters.COMMAND), message_handler))
 
     print("🤖 Python Game Bot Running...")
