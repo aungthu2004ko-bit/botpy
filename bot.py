@@ -639,7 +639,7 @@ PRE_KBOX_RARITY_WEIGHTS = {
     "Yugen": 2,
     "Kryora": 1,
 }
-USER_CARD_MAX_PER_ID = 3
+USER_CARD_MAX_PER_ID = None  # No per-card ownership cap
 
 
 async def get_pre_kbox_weighted_card(conn, user_id):
@@ -651,9 +651,8 @@ async def get_pre_kbox_weighted_card(conn, user_id):
         LEFT JOIN user_cards uc
           ON uc.card_id = c.card_id AND uc.user_id = $1
         WHERE c.rarity = ANY($2::text[])
-          AND COALESCE(uc.amount, 0) < $3
           AND c.is_locked = FALSE
-    """, user_id, list(PRE_KBOX_RARITY_WEIGHTS.keys()), USER_CARD_MAX_PER_ID)
+    """, user_id, list(PRE_KBOX_RARITY_WEIGHTS.keys()))
 
     # Preserve the existing fallback behavior when every eligible card is locked.
     if not rows:
@@ -664,8 +663,7 @@ async def get_pre_kbox_weighted_card(conn, user_id):
             LEFT JOIN user_cards uc
               ON uc.card_id = c.card_id AND uc.user_id = $1
             WHERE c.rarity = ANY($2::text[])
-              AND COALESCE(uc.amount, 0) < $3
-        """, user_id, list(PRE_KBOX_RARITY_WEIGHTS.keys()), USER_CARD_MAX_PER_ID)
+        """, user_id, list(PRE_KBOX_RARITY_WEIGHTS.keys()))
 
     if not rows:
         return None
@@ -700,9 +698,8 @@ async def get_kbox_tier_card(conn, user_id, allowed_rarities):
         FROM cards c
         LEFT JOIN user_cards uc ON uc.card_id = c.card_id AND uc.user_id = $1
         WHERE c.rarity = ANY($2::text[])
-          AND COALESCE(uc.amount, 0) < $3
           AND (c.is_locked = FALSE OR c.rarity = 'Beyond')
-    """, user_id, allowed_rarities, USER_CARD_MAX_PER_ID)
+    """, user_id, allowed_rarities)
     if not rows:
         return None
     by_rarity = {}
@@ -715,18 +712,16 @@ async def get_kbox_tier_card(conn, user_id, allowed_rarities):
 
 
 async def add_user_card_with_limit(conn, user_id, card_id, amount=1):
-    """Atomically add cards only if the user's resulting amount will not exceed 3."""
-    if amount < 1 or amount > USER_CARD_MAX_PER_ID:
+    """Add any positive number of copies; card ownership has no 3x cap."""
+    if amount < 1:
         return False
-    result = await conn.fetchrow("""
+    await conn.execute("""
         INSERT INTO user_cards (user_id, card_id, amount)
         VALUES ($1, $2, $3)
         ON CONFLICT (user_id, card_id) DO UPDATE
         SET amount = user_cards.amount + EXCLUDED.amount
-        WHERE user_cards.amount + EXCLUDED.amount <= $4
-        RETURNING amount
-    """, user_id, card_id, amount, USER_CARD_MAX_PER_ID)
-    return result is not None
+    """, user_id, card_id, amount)
+    return True
 
 
 async def check_and_auto_lock_card(conn, card_id):
@@ -1074,13 +1069,13 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             card = await get_pre_kbox_weighted_card(conn, user.id)
             if not card:
                 return await _safe_reply_text(msg, 
-                    "❌ No eligible cards available. You may already own 3 copies of every available card."
+                    "❌ No eligible cards available right now."
                 )
 
             added = await add_user_card_with_limit(conn, user.id, card['card_id'], 1)
             if not added:
                 return await _safe_reply_text(msg, 
-                    "❌ You already own the maximum 3 copies of this card. Please try again."
+                    "❌ This card could not be added. Please try again."
                 )
 
             pre_count += 1
@@ -1380,7 +1375,7 @@ async def got_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             added = await add_user_card_with_limit(conn, ADMIN_ID, target_card_id, 1)
             if not added:
                 return await _safe_reply_text(update.effective_message, 
-                    "❌ Admin account already owns the maximum 3 copies of this card."
+                    "❌ This card could not be added to the admin account."
                 )
             await check_and_auto_lock_card(conn, target_card_id)
 
@@ -1877,10 +1872,43 @@ async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, msg_id: i
                 current['ended'] = True
                 expired = True
     if expired:
+        card = (drop or {}).get('card') or {}
+        rarity = get_rarity_display(card.get('rarity') or 'Ten')
+        card_name = html.escape(str(card.get('name') or 'Unknown'))
+        card_id = html.escape(str(card.get('card_id') or ''))
+        collection = html.escape(str(card.get('collection') or 'N/A'))
+        reveal_caption = (
+            "⌛ ကဒ်ကောက်သူမရှိလို့ အချိန်ပြည့်သွားပါပြီ။\n"
+            "🎴 ဒီတစ်ခေါက်ကျခဲ့တဲ့ ကဒ်ကတော့ —\n\n"
+            f"🍀 Name: {card_name}\n"
+            f"🆔 ID: <code>{card_id}</code>\n"
+            f"🌟 Rarity: {rarity}\n"
+            f"📚 Collection: {collection}"
+        )
         try:
-            await context.bot.send_message(chat_id, '⏰ အချိန်ပြည့်သွားပါပြီ။ ကဒ်ကို Lock ချလိုက်ပါပြီ။ နောက်ကဒ်ကျမှ ကောက်နိုင်ပါမယ်။')
+            if card.get('file_id') and card.get('type') == 'photo':
+                await context.bot.send_photo(
+                    chat_id=chat_id, photo=card['file_id'], caption=reveal_caption,
+                    parse_mode='HTML', reply_to_message_id=msg_id,
+                    allow_sending_without_reply=True
+                )
+            elif card.get('file_id') and card.get('type') == 'video':
+                await context.bot.send_video(
+                    chat_id=chat_id, video=card['file_id'], caption=reveal_caption,
+                    parse_mode='HTML', reply_to_message_id=msg_id,
+                    allow_sending_without_reply=True
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id, text=reveal_caption, parse_mode='HTML',
+                    reply_to_message_id=msg_id, allow_sending_without_reply=True
+                )
         except Exception as e:
-            print(f"Could not post expired notice: {e}")
+            print(f"Could not post expired card reveal: {e}")
+            try:
+                await context.bot.send_message(chat_id, reveal_caption, parse_mode='HTML')
+            except Exception as fallback_error:
+                print(f"Could not post expired card reveal fallback: {fallback_error}")
     active_card_drops.pop(msg_id, None)
     card_drop_locks.pop(msg_id, None)
 
@@ -3481,14 +3509,7 @@ async def ttcard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         async with db_pool.acquire() as conn:
             async with conn.transaction():
-                affected = await conn.fetch("""
-                    UPDATE user_cards
-                    SET amount = 3
-                    WHERE amount > 3
-                    RETURNING user_id, card_id
-                """)
-                affected_users = len({row["user_id"] for row in affected})
-                affected_rows = len(affected)
+                # Card ownership is unlimited; never trim existing user card amounts.
 
                 locked_kryora = await conn.fetch("""
                     WITH eligible AS (
@@ -3508,10 +3529,8 @@ async def ttcard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await status_msg.edit_text(
             "✅ Card ownership audit completed.\n\n"
-            f"👥 Users corrected: {affected_users}\n"
-            f"🎴 Card records corrected: {affected_rows}\n"
             f"🔒 Kryora cards auto-locked: {locked_kryora_count}\n"
-            "📌 No user can keep more than 3 copies of the same card.",
+            "📌 3x ကန့်သတ်ချက် ဖယ်ရှားထားပြီး ရှိပြီးသားကတ်အရေအတွက်ကို မပြောင်းထားပါ။",
             parse_mode="HTML"
         )
     except Exception as e:
@@ -3567,7 +3586,7 @@ async def cad_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not card:
                 return await _safe_reply_text(msg, "❌ ဒီ Card ID ကို မတွေ့ပါ။")
             if not await add_user_card_with_limit(conn, user.id, card_id, amount):
-                return await _safe_reply_text(msg, "❌ ဒီကဒ်ကို အများဆုံး 3x ပဲ ပိုင်ဆိုင်နိုင်ပါတယ်။")
+                return await _safe_reply_text(msg, "❌ ဒီကဒ်ကို ထည့်လို့မရပါ။")
             await conn.execute(
                 "INSERT INTO cad_daily_claims (user_id, claim_date, count) VALUES ($1, CURRENT_DATE, $2) "
                 "ON CONFLICT (user_id, claim_date) DO UPDATE SET count = cad_daily_claims.count + EXCLUDED.count",
@@ -4462,7 +4481,7 @@ async def kbox_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return await _safe_reply_text(msg, "❌ ဒီ Box အတွက် ရနိုင်တဲ့ကတ် မရှိသေးပါ။ နောက်မှ ထပ်စမ်းပါ။ Kachi မဖြတ်ထားပါ။")
                 added = await add_user_card_with_limit(conn, user.id, card["card_id"], 1)
                 if not added:
-                    return await _safe_reply_text(msg, "❌ ဒီကတ်ကို 3 ကတ်ပြည့်ပိုင်ဆိုင်ထားပါတယ်။ Kachi မဖြတ်ထားပါ။")
+                    return await _safe_reply_text(msg, "❌ ဒီကတ်ကို ထည့်လို့မရပါ။ Kachi မဖြတ်ထားပါ။")
                 await check_and_auto_lock_card(conn, card["card_id"])
                 new_balance = balance - cost
                 kbox_count += 1
@@ -5450,7 +5469,7 @@ async def run_kbox_task(bot, chat_id, query, user_id, display_name):
                 if not card:
                     try:
                         await query.edit_message_text(
-                            "❌ No eligible cards available. You may already own 3 copies of every available card.",
+                            "❌ No eligible cards available right now.",
                             parse_mode="HTML"
                         )
                     except Exception:
@@ -5463,7 +5482,7 @@ async def run_kbox_task(bot, chat_id, query, user_id, display_name):
                 if not added:
                     await conn.execute("UPDATE users SET coins = coins + 1000, kbox_count = GREATEST(0, kbox_count - 1) WHERE user_id = $1", user_id)
                     try:
-                        await query.edit_message_text("❌ You already own 3 copies of that card. Your Kbox fee was refunded.", parse_mode="HTML")
+                        await query.edit_message_text("❌ This card could not be added. Your Kbox fee was refunded.", parse_mode="HTML")
                     except Exception:
                         pass
                     return
@@ -6648,26 +6667,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if coins < price:
                     return await query.answer(f"❌ Insufficient Kachi! You need {price} Kachi (Current: {coins}).", show_alert=True)
 
-                owned_row = await conn.fetchrow(
-                    "SELECT amount FROM user_cards WHERE user_id = $1 AND card_id = $2 FOR UPDATE",
-                    user.id, card_id
-                )
-                owned_amount = owned_row["amount"] if owned_row else 0
-                if owned_amount >= USER_CARD_MAX_PER_ID:
-                    return await query.answer(
-                        "❌ You can own a maximum of 3 copies of the same card.",
-                        show_alert=True
-                    )
-
                 new_coins = coins - price
                 await conn.execute("UPDATE users SET coins = $1 WHERE user_id = $2", new_coins, user.id)
 
-                added = await add_user_card_with_limit(conn, user.id, card_id, 1)
-                if not added:
-                    return await query.answer(
-                        "❌ You can own a maximum of 3 copies of the same card.",
-                        show_alert=True
-                    )
+                await add_user_card_with_limit(conn, user.id, card_id, 1)
                 await check_and_auto_lock_card(conn, card_id)
 
                 card_info = await conn.fetchrow("SELECT name FROM cards WHERE card_id = $1", card_id)
@@ -7019,13 +7022,6 @@ Reply to a user's message and use:
                             )
                             if not sender_card or sender_card["amount"] < amount:
                                 raise ValueError(f"You no longer own enough copies of Card ID {card_id}.")
-                            receiver_card = await conn.fetchrow(
-                                "SELECT amount FROM user_cards WHERE user_id=$1 AND card_id=$2 FOR UPDATE",
-                                receiver_id, card_id
-                            )
-                            receiver_amount = receiver_card["amount"] if receiver_card else 0
-                            if receiver_amount + amount > USER_CARD_MAX_PER_ID:
-                                raise ValueError(f"Receiver cannot own more than 3 copies of Card ID {card_id}.")
                         success_lines = []
                         for item in cards_to_send:
                             card_id = str(item["card_id"])
@@ -7117,41 +7113,18 @@ Reply to a user's message and use:
         return
 
 async def reset3x_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin-only: reduce any ownership above 3 copies of the same card to 3."""
+    """Retired: the global 3x ownership limit has been removed."""
     user = update.effective_user
     if not user or user.id != ADMIN_ID:
         return await _safe_reply_text(update.effective_message, "❌ Admin only.")
-
-    if db_pool is None:
-        return await _safe_reply_text(update.effective_message, "❌ Database is not ready. Please try again.")
-
-    try:
-        async with db_pool.acquire() as conn:
-            async with conn.transaction():
-                affected = await conn.fetch("""
-                    UPDATE user_cards
-                    SET amount = 3
-                    WHERE amount > 3
-                    RETURNING user_id, card_id
-                """)
-
-        affected_users = len({row["user_id"] for row in affected})
-        affected_rows = len(affected)
-        await _safe_reply_text(update.effective_message, 
-            "✅ /reset3x completed\n\n"
-            f"🎴 Card records corrected: {affected_rows}\n"
-            f"👤 Users affected: {affected_users}\n"
-            "📌 Each user now has at most 3 copies of each card.",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        print(f"/reset3x failed for admin {user.id}: {type(e).__name__}: {e}")
-        await _safe_reply_text(update.effective_message, "❌ Reset failed. Check the bot logs and try again.")
+    return await _safe_reply_text(
+        update.effective_message,
+        "ℹ️ 3x ကန့်သတ်ချက်ကို ဖယ်ရှားပြီးပါပြီ။ /reset3x ကို အသုံးပြုရန် မလိုတော့ပါ။"
+    )
 
 
 async def post_init(app: Application):
-    # Initialize the database only. Card ownership limits are enforced during
-    # purchases/gifts; existing over-limit amounts are changed only by /reset3x.
+    # Initialize the database. Card ownership has no per-card 3x limit.
     await init_db()
     app.create_task(daily_top_settlement_worker(app))
 
