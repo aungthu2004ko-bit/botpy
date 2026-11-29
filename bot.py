@@ -48,10 +48,9 @@ def _mono_visible_text(value):
 
     # Only these command labels should appear in Unicode monospace.
     # Every other message, command, name, link, and button label stays plain.
-    mono_commands = re.compile(
-        r'(?<![A-Za-z0-9_])/(?:kc|set|kgift|card|kachi|kbox|pre|khmode|kprofile)(?![A-Za-z0-9_])',
-        re.IGNORECASE,
-    )
+    # Do not Unicode-mangle slash commands: /ᴋᴄ is visually styled but is not
+    # a real Telegram command. Keep the ASCII spelling (for example /kc).
+    mono_commands = re.compile(r'(?!)')
     protected_pattern = re.compile(
         r'(<a\b[^>]*>.*?</a>'
         r'|https?://[^\s<>()]+'
@@ -679,6 +678,40 @@ async def get_pre_kbox_weighted_card(conn, user_id):
     weights = [PRE_KBOX_RARITY_WEIGHTS.get(rarity, 1) for rarity in rarities]
     selected_rarity = random.choices(rarities, weights=weights, k=1)[0]
     return random.choice(available_by_rarity[selected_rarity])
+
+
+KBOX_TIERS = {
+    1: (2000, ["Ten", "Hoshi", "Kami"], "Kami"),
+    2: (5000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei"], "Shinsei"),
+    3: (7000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen"], "Yugen"),
+    4: (10000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden"], "Raiden"),
+    5: (25000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden", "Beyond"], "Beyond"),
+}
+KBOX_RARITY_WEIGHTS = {
+    "Ten": 45, "Hoshi": 25, "Kami": 14, "Kiwami": 8,
+    "Shinsei": 5, "Yugen": 2, "Raiden": 1, "Beyond": 0.5,
+}
+
+async def get_kbox_tier_card(conn, user_id, allowed_rarities):
+    """Pick a card from the selected Kbox's rarity ceiling."""
+    rows = await conn.fetch("""
+        SELECT c.card_id, c.name, c.type, c.file_id, c.rarity, c.collection, c.is_locked,
+               COALESCE(uc.amount, 0) AS owned_amount
+        FROM cards c
+        LEFT JOIN user_cards uc ON uc.card_id = c.card_id AND uc.user_id = $1
+        WHERE c.rarity = ANY($2::text[])
+          AND COALESCE(uc.amount, 0) < $3
+          AND (c.is_locked = FALSE OR c.rarity = 'Beyond')
+    """, user_id, allowed_rarities, USER_CARD_MAX_PER_ID)
+    if not rows:
+        return None
+    by_rarity = {}
+    for row in rows:
+        by_rarity.setdefault(row["rarity"] or "Ten", []).append(row)
+    rarities = list(by_rarity)
+    weights = [KBOX_RARITY_WEIGHTS.get(r, 1) for r in rarities]
+    selected = random.choices(rarities, weights=weights, k=1)[0]
+    return random.choice(by_rarity[selected])
 
 
 async def add_user_card_with_limit(conn, user_id, card_id, amount=1):
@@ -4369,58 +4402,159 @@ async def kbox_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user = update.effective_user
     chat = update.effective_chat
-    msg = update.message
-    msg_id = msg.message_id
+    msg = update.effective_message
     await register_user_group(user, chat, context)
 
-    now = time.time()
-    last_kbox = kbox_cooldowns.get(user.id, 0)
-    if now - last_kbox < 35:
-        remaining = int(35 - (now - last_kbox))
-        return await _safe_reply_text(msg, 
-            f"⏳ မင်္ဂလာပါ {get_mention(user.id, user.first_name)}၊ /kbox ကို တစ်ပွဲပြီးလျှင် 35 စက္ကန့် စောင့်ဆိုင်းပေးပါ။\n"
-            f"⏱ ကျန်ရှိသောအချိန်: {remaining}s",
+    if not context.args:
+        return await _safe_reply_text(
+            msg,
+            "🎁 Kachi Box\n\n"
+            "/kbox 1 — 2,000 Kachi (Ten မှ Kami)\n"
+            "/kbox 2 — 5,000 Kachi (Ten မှ Shinsei)\n"
+            "/kbox 3 — 7,000 Kachi (Ten မှ Yugen)\n"
+            "/kbox 4 — 10,000 Kachi (Ten မှ Raiden)\n"
+            "/kbox 5 — 25,000 Kachi (Ten မှ Beyond)\n\n"
+            "ဖွင့်လိုသော Box နံပါတ်ကို ရွေးပြီး ခေါ်ပါ။",
             parse_mode="HTML"
         )
-    kbox_cooldowns[user.id] = now
 
+    try:
+        tier = int(context.args[0])
+    except (ValueError, TypeError):
+        return await _safe_reply_text(msg, "❌ /kbox 1 မှ /kbox 5 အထိသာ အသုံးပြုနိုင်ပါတယ်။")
+    if tier not in KBOX_TIERS or len(context.args) != 1:
+        return await _safe_reply_text(msg, "❌ အသုံးပြုပုံ: /kbox 1 မှ /kbox 5")
     if user.id in active_kbox_users:
-        return await _safe_reply_text(msg, "❌ သင့်မှာ Kbox တစ်ခု ဖွင့်နေဆဲ ရှိပါသေးသည်။ အရင်ဟာ ပြီးဆုံးသည်အထိ စောင့်ဆိုင်းပေးပါ။")
+        return await _safe_reply_text(msg, "❌ သင့် Kbox ဖွင့်နေဆဲပါ။ ပြီးဆုံးသည်အထိ စောင့်ပေးပါ။")
 
+    now = int(time.time())
     cooldown = 86400
+    cost, allowed_rarities, max_rarity = KBOX_TIERS[tier]
+    active_kbox_users.add(user.id)
+    try:
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                user_row = await conn.fetchrow(
+                    "SELECT kbox_count, last_kbox_reset, coins, name FROM users WHERE user_id = $1 FOR UPDATE",
+                    user.id
+                )
+                if not user_row:
+                    return await _safe_reply_text(msg, "❌ User account မတွေ့ပါ။ /start ကို အရင်နှိပ်ပေးပါ။")
+                kbox_count = user_row["kbox_count"] or 0
+                last_reset = user_row["last_kbox_reset"] or 0
+                balance = user_row["coins"] or 0
+                display_name = user_row["name"] or user.first_name
+                if now - last_reset >= cooldown:
+                    kbox_count = 0
+                    last_reset = now
+                if kbox_count >= 7:
+                    remaining = max(0, cooldown - (now - last_reset))
+                    return await _safe_reply_text(
+                        msg,
+                        f"⏳ တစ်နေ့လျှင် Kbox 7 ကြိမ်သာ ဖွင့်နိုင်ပါတယ်။ ကျန်ချိန် {remaining // 3600}h {(remaining % 3600) // 60}m",
+                        parse_mode="HTML"
+                    )
+                if balance < cost:
+                    return await _safe_reply_text(msg, f"❌ Kachi မလုံလောက်ပါ။ လိုအပ်ချက် {cost:,} / လက်ကျန် {balance:,} Kachi")
 
+                card = await get_kbox_tier_card(conn, user.id, allowed_rarities)
+                if not card:
+                    return await _safe_reply_text(msg, "❌ ဒီ Box အတွက် ရနိုင်တဲ့ကတ် မရှိသေးပါ။ နောက်မှ ထပ်စမ်းပါ။ Kachi မဖြတ်ထားပါ။")
+                added = await add_user_card_with_limit(conn, user.id, card["card_id"], 1)
+                if not added:
+                    return await _safe_reply_text(msg, "❌ ဒီကတ်ကို 3 ကတ်ပြည့်ပိုင်ဆိုင်ထားပါတယ်။ Kachi မဖြတ်ထားပါ။")
+                await check_and_auto_lock_card(conn, card["card_id"])
+                new_balance = balance - cost
+                kbox_count += 1
+                await conn.execute(
+                    "UPDATE users SET coins = $1, kbox_count = $2, last_kbox_reset = $3 WHERE user_id = $4",
+                    new_balance, kbox_count, last_reset, user.id
+                )
+
+        rarity = card.get("rarity", "Ten")
+        caption = (
+            f"🎉 Kbox {tier} Opened! {get_mention(user.id, display_name)}\n\n"
+            f"🎴 Card: {card['name']}\n"
+            f"🆔 ID: <code>{card['card_id']}</code>\n"
+            f"🌟 Rarity: {get_rarity_display(rarity)}\n"
+            f"📚 Collection: {card.get('collection') or 'N/A'}\n\n"
+            f"💸 Cost: {cost:,} Kachi\n"
+            f"💰 Balance: {new_balance:,} Kachi\n"
+            f"🔎 Check: /kc"
+        )
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Harem ❄️", switch_inline_query_current_chat=f"harem.{user.id}", style="success")]])
+        try:
+            if card["type"] == "photo":
+                await _safe_reply_photo(msg, photo=card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard)
+            else:
+                await _safe_reply_video(msg, video=card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard)
+        except Exception as media_error:
+            print(f"Kbox card media send failed: {media_error}")
+            await _safe_reply_text(msg, caption, parse_mode="HTML", reply_markup=keyboard)
+    except Exception as e:
+        print(f"Kbox error: {type(e).__name__}: {e}")
+        await _safe_reply_text(msg, "❌ Kbox ဖွင့်ရာတွင် အမှားဖြစ်နေပါတယ်။ ခဏနေမှ ထပ်စမ်းပါ။")
+    finally:
+        active_kbox_users.discard(user.id)
+
+
+@restricted_command
+async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_force_join(update, context):
+        return
+    user = update.effective_user
+    msg = update.effective_message
+    await register_user_group(user, update.effective_chat, context)
+    if not context.args:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /ksell [Card ID] [အရေအတွက်]\nဥပမာ: /ksell 4549 1")
+    if len(context.args) not in (1, 2):
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /ksell [Card ID] [အရေအတွက်]")
+    card_id = context.args[0].strip()
+    try:
+        amount = int(context.args[1]) if len(context.args) == 2 else 1
+    except ValueError:
+        return await _safe_reply_text(msg, "❌ အရေအတွက် မှန်ကန်စွာ ထည့်ပါ။")
+    if amount < 1:
+        return await _safe_reply_text(msg, "❌ အနည်းဆုံး 1 ကတ် ရောင်းရပါမယ်။")
+
+    price_ranges = {
+        "Ten": (200, 500), "Hoshi": (200, 500), "Kami": (300, 550),
+        "Kiwami": (300, 650), "Shinsei": (500, 800), "Yugen": (800, 1200),
+        "Raiden": (3000, 6000),
+    }
     async with db_pool.acquire() as conn:
-        user_row = await conn.fetchrow("SELECT kbox_count, last_kbox_reset, coins, name FROM users WHERE user_id = $1", user.id)
-        kbox_count = user_row['kbox_count'] if user_row else 0
-        last_kbox_reset = user_row['last_kbox_reset'] if user_row else 0
-        coins = user_row['coins'] if user_row else 1000
-        display_name = user_row['name'] if user_row else user.first_name
-
-        if now - last_kbox_reset >= cooldown:
-            kbox_count = 0
-            last_kbox_reset = now
-            await conn.execute("UPDATE users SET kbox_count = 0, last_kbox_reset = $1 WHERE user_id = $2", now, user.id)
-
-        if kbox_count >= 7:
-            remaining = cooldown - (now - last_kbox_reset)
-            hours = remaining // 3600
-            mins = (remaining % 3600) // 60
-            secs = remaining % 60
-            time_str = f"{hours}h {mins}m {secs}s" if hours > 0 else (f"{mins}m {secs}s" if mins > 0 else f"{secs}s")
-            return await _safe_reply_text(msg, 
-                f"⏳ မင်္ဂလာပါ {get_mention(user.id, display_name)}၊ /kbox ကို တစ်နေ့လျှင် 7 ကြိမ်သာ ဖွင့်လှစ်နိုင်ပါသည်။\n"
-                f"⏱ ကျန်ရှိသောအချိန်: {time_str}",
-                parse_mode="HTML"
+        async with conn.transaction():
+            card = await conn.fetchrow("SELECT card_id, name, rarity FROM cards WHERE card_id = $1", card_id)
+            if not card:
+                return await _safe_reply_text(msg, "❌ Card ID မတွေ့ပါ။")
+            rarity = card["rarity"] or "Ten"
+            if rarity == "Beyond":
+                return await _safe_reply_text(msg, "❌ Beyond ကတ်ကို ရောင်းလို့မရပါ။")
+            if rarity not in price_ranges:
+                return await _safe_reply_text(msg, "❌ ဒီ Rarity ကတ်ကို ရောင်းလို့မရပါ။")
+            owned = await conn.fetchrow(
+                "SELECT amount FROM user_cards WHERE user_id = $1 AND card_id = $2 FOR UPDATE",
+                user.id, card_id
             )
+            owned_amount = owned["amount"] if owned else 0
+            if owned_amount < amount:
+                return await _safe_reply_text(msg, f"❌ ဒီကတ်ကို {owned_amount} ကတ်ပဲ ပိုင်ဆိုင်ထားပါတယ်။")
+            low, high = price_ranges[rarity]
+            payout = sum(random.randint(low, high) for _ in range(amount))
+            if owned_amount == amount:
+                await conn.execute("DELETE FROM user_cards WHERE user_id = $1 AND card_id = $2", user.id, card_id)
+            else:
+                await conn.execute("UPDATE user_cards SET amount = amount - $1 WHERE user_id = $2 AND card_id = $3", amount, user.id, card_id)
+            await conn.execute("UPDATE users SET coins = coins + $1 WHERE user_id = $2", payout, user.id)
+            balance = await conn.fetchval("SELECT coins FROM users WHERE user_id = $1", user.id)
 
-        if coins < 1000:
-            return await _safe_reply_text(msg, f"❌ Insufficient Kachi! You need 1000 Kachi (Current: {coins}).")
+    each_min, each_max = price_ranges[rarity]
+    await _safe_reply_text(
+        msg,
+        f"✅ Card Sold Successfully!\n\n🎴 {card['name']} ({card_id})\n🌟 {get_rarity_display(rarity)}\n📦 Sold: {amount}x\n💰 Received: {payout:,} Kachi\n🎲 Each Card: {each_min:,}–{each_max:,} Kachi\n💳 Balance: {balance:,} Kachi",
+        parse_mode="HTML"
+    )
 
-    text = "Welcome To Kbox 💤\nLet's Open 🔫 (Cost: 1000 Kachi)"
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("OPEN", callback_data=f"kbox_open_{user.id}", style="success")]
-    ])
-    await _safe_reply_text(msg, text, parse_mode="HTML", reply_markup=keyboard)
 
 @restricted_command
 async def ksearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7038,7 +7172,7 @@ DOT_COMMANDS = {
     "start": start_cmd, "pre": pre_cmd, "kc": check_kc_cmd,
     "kprofile": kprofile_cmd, "khmode": khmode_cmd, "resethmode": resethmode_cmd,
     "mm": mm_cmd, "kname": kname_cmd, "kachi": kachi_cmd, "myre": myre_cmd,
-    "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "kbox": kbox_cmd,
+    "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "kbox": kbox_cmd, "ksell": ksell_cmd,
     "kdaily": kdaily_cmd, "set": set_card_cmd, "edit": edit_card_rarity_cmd,
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
     "card": card_detail_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
@@ -7108,6 +7242,7 @@ def main():
     app.add_handler(CommandHandler("kdic", kdic_cmd))
     app.add_handler(CommandHandler("kbet", kbet_cmd))
     app.add_handler(CommandHandler("kbox", kbox_cmd))
+    app.add_handler(CommandHandler("ksell", ksell_cmd))
     app.add_handler(CommandHandler("kdaily", kdaily_cmd))
     app.add_handler(CommandHandler("set", set_card_cmd))
     app.add_handler(CommandHandler("edit", edit_card_rarity_cmd))
