@@ -4653,7 +4653,6 @@ async def render_see_rarity_page(query, context, owner_id, rarity, page):
     )
 
 
-@restricted_command
 async def _start_card_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str):
     user = update.effective_user
     msg = update.effective_message
