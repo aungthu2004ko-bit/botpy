@@ -2201,7 +2201,7 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     async with db_pool.acquire() as conn:
         user_row = await conn.fetchrow(
-            "SELECT name, coins, selected_card_id, banned, muted_until FROM users WHERE user_id = $1",
+            "SELECT name, coins, banned, muted_until FROM users WHERE user_id = $1",
             user.id
         )
         if not user_row:
@@ -2210,7 +2210,7 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 user.id, user.first_name or "User"
             )
             user_row = await conn.fetchrow(
-                "SELECT name, coins, selected_card_id, banned, muted_until FROM users WHERE user_id = $1",
+                "SELECT name, coins, banned, muted_until FROM users WHERE user_id = $1",
                 user.id
             )
 
@@ -2254,19 +2254,16 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ), 0)
             """, chat.id, user.id)
 
-        fav_card = None
-        selected_id = user_row['selected_card_id'] if user_row else None
-        if selected_id:
-            fav_card = await conn.fetchrow(
-                "SELECT name, card_id FROM cards WHERE card_id = $1", selected_id
-            )
+        fav_card = await conn.fetchrow("""
+            SELECT c.name, c.card_id
+            FROM user_favorite_cards f
+            JOIN cards c ON c.card_id = f.card_id
+            JOIN user_cards uc ON uc.user_id = f.user_id AND uc.card_id = f.card_id
+            WHERE f.user_id = $1 AND uc.amount > 0
+        """, user.id)
         if not fav_card:
-            fav_card = await conn.fetchrow("""
-                SELECT c.name, c.card_id
-                FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id
-                WHERE uc.user_id = $1
-                ORDER BY uc.amount DESC, c.card_id ASC LIMIT 1
-            """, user.id)
+            # Remove stale favorite references after a full card transfer.
+            await conn.execute("DELETE FROM user_favorite_cards WHERE user_id=$1", user.id)
 
     display_name = user.first_name or (user_row['name'] if user_row else None) or "User"
     name_line = get_mention(user.id, display_name)
@@ -2728,15 +2725,19 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                    LIMIT 10""",
                 today
             )
-        lines = [f"🏆 DAILY TOP 10", f"📅 {today.strftime('%d %b %Y')}", "", "Daily Catchers", "━━━━━━━━━━━━━━━━━━"]
+        lines = [
+            f"🌏 Daily Top 10 📆 {today.strftime('%d %b %Y')}",
+            "",
+            "ᴅᴀɪʟʏ ᴛᴏᴘ ᴄᴀᴛᴄʜᴇʀs ⑅",
+            "",
+        ]
         medals = ["🥇", "🥈", "🥉"]
         rewards = [20000, 15000, 10000, 5000, 5000, 5000, 5000, 5000, 5000, 5000]
         if rows:
             for rank, row in enumerate(rows, 1):
-                prefix = medals[rank - 1] if rank <= 3 else f"{rank}."
+                prefix = medals[rank - 1] if rank <= 3 else f"{rank}"
                 lines.append(
-                    f"{prefix} {get_mention(row['user_id'], row['name'])} — "
-                    f"{row['total_catches']} catches — 🎁 {rewards[rank - 1]:,} Kachi"
+                    f"{prefix} {get_mention(row['user_id'], row['name'])} 🎁{rewards[rank - 1] // 1000}k"
                 )
         else:
             lines.append("ဒီနေ့ ကတ်ကောက်ထားသူ မရှိသေးပါ။")
@@ -3502,35 +3503,6 @@ async def edit_card_rarity_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
 
 
-@restricted_command
-async def set_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
-    user = update.effective_user
-    chat = update.effective_chat
-    msg_id = update.message.message_id
-    await register_user_group(user, chat, context)
-
-    if not context.args:
-        return await _safe_reply_text(update.effective_message, "❌ Usage: `/set [Card_ID]`", parse_mode="Markdown")
-
-    target_card_id = context.args[0]
-
-    async with db_pool.acquire() as conn:
-        async with conn.transaction():
-            has_card = await conn.fetchrow("""
-                SELECT c.name FROM user_cards uc
-                JOIN cards c ON uc.card_id = c.card_id
-                WHERE uc.user_id = $1 AND uc.card_id = $2
-            """, user.id, target_card_id)
-
-            if not has_card:
-                return await _safe_reply_text(update.effective_message, f"❌ You do not own Card ID <code>{target_card_id}</code>.", parse_mode="HTML")
-
-            await conn.execute("UPDATE users SET selected_card_id = $1 WHERE user_id = $2", target_card_id, user.id)
-
-    await _safe_reply_text(update.effective_message, f"✅ Active profile card changed to {has_card['name']} for /kc.", parse_mode="HTML")
-
 
 @restricted_command
 async def kfav_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3920,8 +3892,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
     msg_id = update_or_query.message.message_id if isinstance(update_or_query, Update) and update_or_query.message else None
 
     async with db_pool.acquire() as conn:
-        user_row = await conn.fetchrow("SELECT selected_card_id, name, kc_rarity_mode FROM users WHERE user_id = $1", target_id)
-        selected_card_id = user_row['selected_card_id'] if user_row else None
+        user_row = await conn.fetchrow("SELECT name, kc_rarity_mode FROM users WHERE user_id = $1", target_id)
         display_name = user_row['name'] if user_row else user.first_name
         rarity_mode = user_row['kc_rarity_mode'] if user_row else None
 
@@ -3981,20 +3952,21 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         else:
             return await update_or_query.edit_message_caption(caption=full_text, parse_mode="HTML", reply_markup=keyboard)
 
-    active_card = None
-    if selected_card_id:
-        active_card = next((c for c in user_card_rows if c['card_id'] == selected_card_id), None)
-    if not active_card:
-        active_card = user_card_rows[-1]
+    active_card = user_card_rows[-1]
 
     async with db_pool.acquire() as conn:
         favorite_card = await conn.fetchrow(
             "SELECT c.card_id,c.name,c.type,c.file_id,c.rarity,c.collection "
-            "FROM user_favorite_cards f JOIN cards c ON c.card_id=f.card_id WHERE f.user_id=$1",
+            "FROM user_favorite_cards f JOIN cards c ON c.card_id=f.card_id "
+            "JOIN user_cards uc ON uc.user_id=f.user_id AND uc.card_id=f.card_id "
+            "WHERE f.user_id=$1 AND uc.amount>0",
             target_id
         )
     if favorite_card:
         active_card = favorite_card
+    else:
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM user_favorite_cards WHERE user_id=$1", target_id)
 
     start_idx = page * per_page
     end_idx = start_idx + per_page
@@ -4905,8 +4877,7 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     caption_text = f"""🦋 Here We Go Character Information !
 
-🐞 Collection Name
-{col_name}
+<b>{html.escape(str(col_name))}</b>
 ━━━━━━━━━━━━━━━━━━
 {card['card_id']} - {card['name']}
 [ {get_rarity_emoji(r)} · {r_display} ]
@@ -6639,7 +6610,7 @@ You can buy Legendary / Mystical / Divine / Rare / Birthday Special rarity cards
 - /ktop - View the Global Leaderboard.
 - /kgtop - View the Group Leaderboard.
 - /card [card_id] - View card details and owners.
-- /set [card_id] - Set your profile card for /kc."""
+- /kfav [card_id] - Set your favorite card for /kc."""
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data="menu_back", style="primary")]])
         try:
             await query.edit_message_text(help_text, parse_mode="HTML", reply_markup=markup)
@@ -6902,6 +6873,21 @@ Reply to a user's message and use:
                             await check_and_auto_lock_card(conn, card_id)
                             qty = f" ×{amount}" if amount > 1 else ""
                             success_lines.append(f"{html.escape(card_name)} (ID: <code>{html.escape(card_id)}</code>){qty}")
+                        for item in cards_to_send:
+                            transferred_id = str(item["card_id"])
+                            remaining = await conn.fetchval(
+                                "SELECT amount FROM user_cards WHERE user_id=$1 AND card_id=$2",
+                                sender_id, transferred_id
+                            )
+                            if not remaining or int(remaining) <= 0:
+                                await conn.execute(
+                                    "DELETE FROM user_favorite_cards WHERE user_id=$1 AND card_id=$2",
+                                    sender_id, transferred_id
+                                )
+                                await conn.execute(
+                                    "UPDATE users SET selected_card_id=NULL WHERE user_id=$1 AND selected_card_id=$2",
+                                    sender_id, transferred_id
+                                )
                         success_text = (
                             f"✅ {get_mention(sender_id, user.first_name)} sent the following card(s) to "
                             f"{get_mention(receiver_id, receiver_name)}!\n\n" + "\n".join(success_lines)
@@ -7007,7 +6993,7 @@ DOT_COMMANDS = {
     "kprofile": kprofile_cmd, "khmode": khmode_cmd, "resethmode": resethmode_cmd,
     "mm": mm_cmd, "kname": kname_cmd, "kachi": kachi_cmd, "myre": myre_cmd,
     "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "kbox": kbox_cmd, "ksell": ksell_cmd,
-    "kdaily": kdaily_cmd, "set": set_card_cmd, "edit": edit_card_rarity_cmd,
+    "kdaily": kdaily_cmd, "edit": edit_card_rarity_cmd,
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
     "card": card_detail_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
@@ -7078,7 +7064,6 @@ def main():
     app.add_handler(CommandHandler("kbox", kbox_cmd))
     app.add_handler(CommandHandler("ksell", ksell_cmd))
     app.add_handler(CommandHandler("kdaily", kdaily_cmd))
-    app.add_handler(CommandHandler("set", set_card_cmd))
     app.add_handler(CommandHandler("edit", edit_card_rarity_cmd))
     app.add_handler(CommandHandler("kfav", kfav_cmd))
     app.add_handler(CommandHandler("kgift", kgift_cmd))
