@@ -508,6 +508,17 @@ async def _init_db_once():
             if g['threshold'] is not None:
                 group_threshold[g['chat_id']] = g['threshold']
 
+        # Birthday Special rarity has been retired; remove old cards and their ownership/favorites.
+        birthday_ids = await conn.fetch("SELECT card_id FROM cards WHERE rarity = 'Birthday Special'")
+        if birthday_ids:
+            ids = [str(row['card_id']) for row in birthday_ids]
+            await conn.execute("UPDATE active_card_drops SET ended = TRUE WHERE card_id = ANY($1::text[])", ids)
+            await conn.execute("DELETE FROM user_favorite_cards WHERE card_id = ANY($1::text[])", ids)
+            await conn.execute("DELETE FROM user_cards WHERE card_id = ANY($1::text[])", ids)
+            await conn.execute("DELETE FROM cards WHERE card_id = ANY($1::text[])", ids)
+        # Superme cards are available until 20 successful group drops, then remain locked.
+        await conn.execute("UPDATE cards SET is_locked = (drop_catches >= 20) WHERE rarity = 'Beyond'")
+
         # Video cards belong exclusively to Kryora; Kryora must contain videos only.
         await conn.execute("UPDATE cards SET rarity = 'Kryora' WHERE LOWER(COALESCE(type, '')) = 'video'")
         await conn.execute("UPDATE cards SET rarity = 'Raiden' WHERE rarity = 'Kryora' AND LOWER(COALESCE(type, '')) <> 'video'")
@@ -590,7 +601,6 @@ def get_rarity_emoji(r):
         'Kami': "🟠",
         'Hoshi': "🟣",
         'Ten': "🔵",
-        'Birthday Special': "🎀ʙɪʀᴛʜᴅᴀʏ sᴘᴇᴄɪᴀʟ🧸",
     }.get(r, "🔵")
 
 
@@ -606,15 +616,12 @@ def get_rarity_name(r):
         'Kami': 'Rare',
         'Hoshi': 'Uncommon',
         'Ten': 'Common',
-        'Birthday Special': 'Birthday Special',
     }.get(r, str(r or 'Common'))
 
 
 def get_rarity_display(r):
     if r == 'Monster':
         return "🧪Monster🧪"
-    if r == 'Birthday Special':
-        return get_rarity_emoji(r)
     return f"{get_rarity_emoji(r)} {get_rarity_name(r)}"
 
 # Rarity probabilities used only by /pre and /kbox.
@@ -686,7 +693,7 @@ async def get_kbox_tier_card(conn, user_id, allowed_rarities):
         FROM cards c
         LEFT JOIN user_cards uc ON uc.card_id = c.card_id AND uc.user_id = $1
         WHERE c.rarity = ANY($2::text[])
-          AND (c.is_locked = FALSE OR c.rarity = 'Beyond')
+          AND c.is_locked = FALSE
     """, user_id, allowed_rarities)
     if not rows:
         return None
@@ -713,10 +720,14 @@ async def add_user_card_with_limit(conn, user_id, card_id, amount=1):
 
 
 async def check_and_auto_lock_card(conn, card_id):
-    # Kryora cards lock after 30 distributed copies; Raiden cards lock after 20.
-    card_info = await conn.fetchrow("SELECT rarity, is_locked FROM cards WHERE card_id = $1", card_id)
+    # Superme locks after 20 successful normal drops; other rarity limits stay unchanged.
+    card_info = await conn.fetchrow("SELECT rarity, is_locked, drop_catches FROM cards WHERE card_id = $1", card_id)
     if card_info and not card_info['is_locked']:
         rarity = card_info['rarity']
+        if rarity == 'Beyond':
+            if int(card_info.get('drop_catches') or 0) >= 20:
+                await conn.execute("UPDATE cards SET is_locked = TRUE WHERE card_id = $1", card_id)
+            return
         lock_limit = 15 if rarity == 'Monster' else (20 if rarity == 'Raiden' else (30 if rarity == 'Kryora' else None))
         if lock_limit is not None:
             total_copies = await conn.fetchval(
@@ -936,18 +947,17 @@ def get_mention(user_id, name):
     return f'<a href="tg://user?id={user_id}">{clean_name}</a>'
 
 async def get_weighted_random_card(conn):
-    # Regular drops include Superme (rarest) and all normal rarities, but never Birthday Special.
-    # Superme cards are normally admin-locked, so allow them into drops explicitly.
-    all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE (is_locked = FALSE OR rarity = 'Beyond') AND rarity != 'Birthday Special'")
+    # Regular drops include unlocked Superme (rarest) and all normal rarities.
+    all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE")
     if not all_cards:
-        all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE rarity != 'Birthday Special' AND (rarity = 'Beyond' OR ((rarity != 'Raiden' OR is_locked = FALSE) AND (rarity != 'Monster' OR is_locked = FALSE)))")
+        all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE")
         if not all_cards:
             return None
 
     # Pick the rarity first, then a random card within that rarity. This keeps
     # rarity odds stable even when one rarity contains more cards than another.
     rarity_weights = {
-        'Beyond': 0.01,    # 🪞 Superme (rarest)
+        'Beyond': 0.01,    # 🪞 Superme (rarest; locks after 20 successful drops)
         'Kryora': 0.06,    # ✨ Cataphract
         'Raiden': 0.12,    # ⚡ Crossverse
         'Monster': 0.25,   # 🧪 Monster
@@ -1020,7 +1030,7 @@ async def check_main_group_restriction(update: Update, context: ContextTypes.DEF
             return False
     return True
 
-# /pre Command Implementation (Monster, Crossverse, Superme and Birthday Special are excluded)
+# /pre Command Implementation (Monster, Crossverse and Superme are excluded)
 @restricted_command
 async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_force_join(update, context):
@@ -1568,12 +1578,10 @@ async def spw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             card = await conn.fetchrow("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE card_id=$1", target_id)
             if not card:
                 return await _safe_reply_text(msg, f"❌ Card ID <code>{target_id}</code> not found in database.", parse_mode='HTML')
-            if card.get('rarity') in ('Beyond', 'Birthday Special'):
-                return await _safe_reply_text(msg, "❌ Admin-only cards cannot be spawned as normal drops.")
-            if card.get('rarity') in ('Raiden', 'Monster') and card.get('is_locked'):
-                return await _safe_reply_text(msg, f"🔒 This {card.get('rarity')} card is auto-locked and cannot drop again.")
+            if card.get('is_locked'):
+                return await _safe_reply_text(msg, f"🔒 This {get_rarity_name(card.get('rarity'))} card is locked and cannot be dropped.")
         else:
-            cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection FROM cards WHERE rarity NOT IN ('Birthday Special','Beyond') AND (rarity != 'Raiden' OR is_locked = FALSE) AND (rarity != 'Monster' OR is_locked = FALSE)")
+            cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection FROM cards WHERE is_locked = FALSE")
             if not cards:
                 return await _safe_reply_text(msg, "❌ No cards available in database!")
             card = random.choice(cards)
@@ -1758,6 +1766,10 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                        ON CONFLICT (user_id, card_id)
                        DO UPDATE SET amount = user_cards.amount + 1""",
                     user.id, drop['card_id']
+                )
+                await conn.execute(
+                    "UPDATE cards SET drop_catches = drop_catches + 1 WHERE card_id = $1 AND rarity = 'Beyond'",
+                    drop['card_id']
                 )
                 await check_and_auto_lock_card(conn, drop['card_id'])
                 owned_amount = await conn.fetchval(
@@ -2007,7 +2019,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 4. /addadmin [user_id] - Add Card Admin
 5. /unadmin [user_id] - Remove Card Admin
 6. /got [card_id] - Get card directly to your inventory (Admin only)
-7. /add - Add new card (reply to media) / /add [user_id] for Birthday Special / Superme card
+7. /add - Add new card (reply to media)
 8. /unlock [card_id/all] - Unlock Divine, locked card, or all cards
 9. /lock [card_id/all] - Lock card or all cards
 10. /spw [card_id] - Spawn random card or specific card
@@ -2190,7 +2202,6 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("Kryora", "✨", "CATAPHRACT"),
         ("Raiden", "⚡", "CROSSVERSE"),
         ("Monster", "🧪", "MONSTER"),
-        ("Birthday Special", "🎀", "BIRTHDAY"),
         ("Yugen", "⚜️", "DIVINE"),
         ("Shinsei", "💮", "MYSTICAL"),
         ("Kiwami", "🟡", "LEGENDARY"),
@@ -2845,7 +2856,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     reply = update.message.reply_to_message
     if not reply or (not reply.photo and not reply.video):
-        return await _safe_reply_text(update.effective_message, "❌ Reply to a photo or video with `/add [name]` or `/add [user_id]` (for Birthday Special / Superme)", parse_mode="Markdown")
+        return await _safe_reply_text(update.effective_message, "❌ Reply to a photo or video with `/add [name]` or `/add beyond` (for Superme)", parse_mode="Markdown")
 
     raw_args = update.message.text.partition(" ")[2].strip()
     if "/" not in raw_args:
@@ -2924,7 +2935,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             async with conn.transaction():
                 await conn.execute("""
                     INSERT INTO cards (card_id, name, type, file_id, rarity, collection, is_locked)
-                    VALUES ($1, $2, $3, $4, $5, $6, TRUE)
+                    VALUES ($1, $2, $3, $4, $5, $6, FALSE)
                 """, card_id, card_name, c_type, file_id, rarity, selected_collection)
 
         r_display = get_rarity_display(rarity)
@@ -2951,80 +2962,10 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     if is_birthday_add:
-        if user.id != ADMIN_ID:
-            return await _safe_reply_text(update.effective_message, "❌ Only the Bot Admin can add Birthday Special cards!")
-        
-        async with db_pool.acquire() as conn:
-            u_row = await conn.fetchrow("SELECT name FROM users WHERE user_id = $1", target_user_id)
-        user_name = u_row['name'] if u_row else "User"
-        try:
-            chat_obj = await context.bot.get_chat(target_user_id)
-            if chat_obj.first_name:
-                user_name = chat_obj.first_name
-        except Exception:
-            pass
-
-        user_mention = get_mention(target_user_id, user_name)
-        card_name = f"{user_mention} 🎀ʙɪʀᴛʜᴅᴀʏ sᴘᴇᴄɪᴀʟ🧸"
-        rarity = "Birthday Special"
-
-        if custom_card_id:
-            card_id = custom_card_id
-            async with db_pool.acquire() as conn:
-                existing_c = await conn.fetchrow("SELECT card_id FROM cards WHERE card_id = $1", card_id)
-                if existing_c:
-                    return await _safe_reply_text(update.effective_message, f"⚠️ Card ID (<code>{card_id}</code>) already exists.", parse_mode="HTML")
-        else:
-            async with db_pool.acquire() as conn:
-                while True:
-                    rand_id = str(random.randint(1000, 9999))
-                    exists = await conn.fetchrow("SELECT card_id FROM cards WHERE card_id = $1", rand_id)
-                    if not exists:
-                        card_id = rand_id
-                        break
-
-        if reply.photo:
-            file_id = reply.photo[-1].file_id
-            c_type = "photo"
-        else:
-            file_id = reply.video.file_id
-            c_type = "video"
-        if c_type == "video":
-            return await _safe_reply_text(update.effective_message, "❌ Video Card ကို Cataphract မှာသာ Add လုပ်နိုင်ပါတယ်။ /add [name] နဲ့ ပုံမှန် Add လုပ်ပါ။")
-        selected_collection = collection_name
-
-        async with db_pool.acquire() as conn:
-            async with conn.transaction():
-                await conn.execute("""
-                    INSERT INTO cards (card_id, name, type, file_id, rarity, collection, is_locked)
-                    VALUES ($1, $2, $3, $4, $5, $6, FALSE)
-                """, card_id, card_name, c_type, file_id, rarity, selected_collection)
-
-        r_display = get_rarity_display(rarity)
-        log_text = f"""New Birthday Special card added successfully
-
-❀ Card Name : {card_name}
-     ❝  ID : {card_id}
-❀ Type : {c_type.capitalize()}
-🌟 Rarity : {r_display}
-📚 Collection : {selected_collection}
-👤 Added By : {get_mention(user.id, user.first_name)}"""
-
-        try:
-            if c_type == "photo":
-                asyncio.create_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=file_id, caption=log_text, parse_mode="HTML"))
-            else:
-                asyncio.create_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=file_id, caption=log_text, parse_mode="HTML"))
-        except Exception:
-            pass
-
-        return await _safe_reply_text(update.effective_message, 
-            f"✅ Birthday Special card added successfully!\n\n🆔 Card ID: <code>{card_id}</code>\n🎴 Name: {card_name}\n🌟 Rarity: {r_display}\n📚 Collection: {selected_collection}",
-            parse_mode="HTML"
-        )
+        return await _safe_reply_text(update.effective_message, "❌ Birthday Special ကတ်များကို ထပ်မံ Add လုပ်၍မရတော့ပါ။")
 
     # Restriction: Other Card Admins can add Common through Cataphract, plus Monster.
-    # Raiden, Birthday Special, Beyond are restricted to Main Admin ID only.
+    # Raiden and Beyond are restricted to Main Admin ID only.
     card_id = None
     card_name = None
 
@@ -3078,7 +3019,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user.id, json.dumps(pending_card_adds[user.id], ensure_ascii=False)
         )
 
-    # Card Admins may also add Monster; Beyond, Raiden and Birthday Special remain Bot Admin-only.
+    # Card Admins may also add Monster; Beyond and Raiden remain Bot Admin-only.
     keyboard_rows = [
         [InlineKeyboardButton("🧪Monster🧪", callback_data=f"addrarity_{user.id}_Monster", style="primary")],
         [InlineKeyboardButton("⚜️ Divine", callback_data=f"addrarity_{user.id}_Yugen", style="primary")],
@@ -3099,7 +3040,6 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user.id == ADMIN_ID and c_type != "video":
         keyboard_rows.insert(0, [InlineKeyboardButton("🪞 Superme", callback_data=f"addrarity_{user.id}_Beyond", style="primary")])
         keyboard_rows.insert(1, [InlineKeyboardButton("⚡ Crossverse", callback_data=f"addrarity_{user.id}_Raiden", style="primary")])
-        keyboard_rows.insert(2, [InlineKeyboardButton("🎀 Birthday Special", callback_data=f"addrarity_{user.id}_Birthday Special", style="primary")])
 
     await _safe_reply_text(update.effective_message, 
         f"🎴 Card Info Ready:\n"
@@ -3156,15 +3096,12 @@ async def import_forwarded_card_log(update: Update, context: ContextTypes.DEFAUL
         return await _safe_reply_text(msg, "❌ Card Log ထဲက ID / Name / Rarity ကို မဖတ်နိုင်ပါ။ မူရင်း Log ကို Screenshot ပို့ပေးပါ။")
 
     rarity = None
-    for candidate in ("Birthday Special", "Beyond", "Monster", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"):
+    for candidate in ("Beyond", "Monster", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"):
         if candidate.lower() in rarity_line.lower():
             rarity = candidate
             break
     if rarity is None:
-        if "🎀" in rarity_line:
-            rarity = "Birthday Special"
-        else:
-            return await _safe_reply_text(msg, f"❌ မသိတဲ့ Rarity ဖြစ်ပါတယ်: {rarity_line}")
+        return await _safe_reply_text(msg, f"❌ မသိတဲ့ Rarity ဖြစ်ပါတယ်: {rarity_line}")
 
     if msg.photo:
         file_id, c_type = msg.photo[-1].file_id, "photo"
@@ -3323,7 +3260,6 @@ async def import_character_catcher_forward(update: Update, context: ContextTypes
     rarities = [
         [InlineKeyboardButton("🪞 Superme", callback_data=f"ccrarity_{user.id}_Beyond", style="primary")],
         [InlineKeyboardButton("⚡ Crossverse", callback_data=f"ccrarity_{user.id}_Raiden", style="primary")],
-        [InlineKeyboardButton("🎀 Birthday Special", callback_data=f"ccrarity_{user.id}_Birthday Special", style="primary")],
         [InlineKeyboardButton("⚜️ Divine", callback_data=f"ccrarity_{user.id}_Yugen", style="primary")],
         [InlineKeyboardButton("💮 Mystical", callback_data=f"ccrarity_{user.id}_Shinsei", style="primary"), InlineKeyboardButton("🟡 Legendary", callback_data=f"ccrarity_{user.id}_Kiwami", style="primary")],
         [InlineKeyboardButton("🟠 Rare", callback_data=f"ccrarity_{user.id}_Kami", style="primary"), InlineKeyboardButton("🟣 Uncommon", callback_data=f"ccrarity_{user.id}_Hoshi", style="primary")],
@@ -3487,7 +3423,7 @@ async def edit_card_rarity_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
         return await _safe_reply_text(update.effective_message, f"❌ Card ID {html.escape(card_id)} မတွေ့ပါ။")
     rarities = [
         ("Beyond", "🪞"), ("Kryora", "✨"), ("Raiden", "⚡"), ("Monster", "🧪"),
-        ("Birthday Special", "🎀"), ("Yugen", "⚜️"), ("Shinsei", "💮"),
+        ("Yugen", "⚜️"), ("Shinsei", "💮"),
         ("Kiwami", "🟡"), ("Kami", "🟠"), ("Hoshi", "🟣"), ("Ten", "🔵")
     ]
     buttons = []
@@ -3596,7 +3532,7 @@ async def khmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🪞 Superme", callback_data=f"khset_{user.id}_Beyond", style="primary"),
-            InlineKeyboardButton("🎀 Birthday Special", callback_data=f"khset_{user.id}_Birthday Special", style="primary")
+            InlineKeyboardButton("🧪 Monster", callback_data=f"khset_{user.id}_Monster", style="primary")
         ],
         [
             InlineKeyboardButton("⚡ Crossverse", callback_data=f"khset_{user.id}_Raiden", style="primary"),
@@ -3642,20 +3578,17 @@ async def kshop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await register_user_group(user, chat, context)
 
     text = f"""Hello {user.first_name}
-You can buy Legendary / Mystical / Divine / Rare / Birthday Special rarity cards here"""
+You can buy Legendary / Mystical / Divine / Rare rarity cards here"""
 
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🎀 Birthday Special", callback_data=f"kshop_rarity_{user.id}_Birthday Special", style="primary"),
-            InlineKeyboardButton("⚜️ Divine", callback_data=f"kshop_rarity_{user.id}_Yugen", style="primary")
+            InlineKeyboardButton("⚜️ Divine", callback_data=f"kshop_rarity_{user.id}_Yugen", style="primary"),
+            InlineKeyboardButton("💮 Mystical", callback_data=f"kshop_rarity_{user.id}_Shinsei", style="primary")
         ],
         [
-            InlineKeyboardButton("💮 Mystical", callback_data=f"kshop_rarity_{user.id}_Shinsei", style="primary"),
-            InlineKeyboardButton("🟡 Legendary", callback_data=f"kshop_rarity_{user.id}_Kiwami", style="primary")
-        ],
-        [
+            InlineKeyboardButton("🟡 Legendary", callback_data=f"kshop_rarity_{user.id}_Kiwami", style="primary"),
             InlineKeyboardButton("🟠 Rare", callback_data=f"kshop_rarity_{user.id}_Kami", style="primary")
-        ]
+        ],
     ])
     await _safe_reply_text(msg, text, parse_mode="HTML", reply_markup=keyboard)
 
@@ -3671,9 +3604,7 @@ async def render_kshop_card(query, context, user_id, rarity, index):
     
     price_key = (user_id, card['card_id'])
     if price_key not in kshop_prices:
-        if rarity == 'Birthday Special':
-            kshop_prices[price_key] = random.randint(80000, 140000)
-        elif rarity == 'Yugen':
+        if rarity == 'Yugen':
             kshop_prices[price_key] = random.randint(36000, 56000)
         elif rarity == 'Shinsei':
             kshop_prices[price_key] = random.randint(18000, 30000)
@@ -3979,11 +3910,26 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
             collections_dict[col] = []
         collections_dict[col].append(c)
 
+    async with db_pool.acquire() as conn:
+        collection_owned_rows = await conn.fetch(
+            "SELECT COALESCE(c.collection, 'N/A') AS collection, COUNT(DISTINCT c.card_id) AS total "
+            "FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id "
+            "WHERE uc.user_id = $1 AND uc.amount > 0 GROUP BY COALESCE(c.collection, 'N/A')",
+            target_id
+        )
+        collection_total_rows = await conn.fetch(
+            "SELECT COALESCE(collection, 'N/A') AS collection, COUNT(*) AS total FROM cards GROUP BY COALESCE(collection, 'N/A')"
+        )
+    collection_owned_counts = {row['collection']: int(row['total']) for row in collection_owned_rows}
+    collection_total_counts = {row['collection']: int(row['total']) for row in collection_total_rows}
+
     content_blocks = ["🍀Collection"]
     for col_name, cards_in_col in collections_dict.items():
         clean_col_name = re.sub(r"^🎞\s*", "", col_name).strip()
         clean_col_name = re.sub(r"\s+\[", "[", clean_col_name)
-        content_blocks.append(f"🍀{html.escape(clean_col_name)}\n------------------------------------------")
+        owned_in_collection = collection_owned_counts.get(col_name, 0)
+        total_in_collection = collection_total_counts.get(col_name, 0)
+        content_blocks.append(f"🍀{html.escape(clean_col_name)} ({owned_in_collection}/{total_in_collection})\n------------------------------------------")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
@@ -4632,17 +4578,25 @@ async def _start_card_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, a
         return await _safe_reply_text(msg, "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။")
     if not context.args:
         command = "/edname" if action == "name" else "/cll"
-        return await _safe_reply_text(msg, f"အသုံးပြုပုံ: `{command} card_id`", parse_mode="Markdown")
-    card_id = context.args[0].strip()
+        usage = "/cll id id id" if action == "collection" else "/edname card_id"
+        return await _safe_reply_text(msg, f"အသုံးပြုပုံ: `{usage}`", parse_mode="Markdown")
+    card_ids = list(dict.fromkeys(arg.strip() for arg in context.args if arg.strip()))
+    if action == "name":
+        card_ids = card_ids[:1]
+    if not card_ids:
+        return await _safe_reply_text(msg, f"အသုံးပြုပုံ: `{('/edname' if action == 'name' else '/cll')} card_id`", parse_mode="Markdown")
     async with db_pool.acquire() as conn:
-        card = await conn.fetchrow("SELECT card_id, name, collection FROM cards WHERE card_id = $1", card_id)
-    if not card:
-        return await _safe_reply_text(msg, f"❌ Card ID `{card_id}` မတွေ့ပါ။", parse_mode="Markdown")
+        cards = await conn.fetch("SELECT card_id, name, collection FROM cards WHERE card_id = ANY($1::text[])", card_ids)
+    found_ids = {str(card['card_id']) for card in cards}
+    missing_ids = [card_id for card_id in card_ids if card_id not in found_ids]
+    if missing_ids:
+        return await _safe_reply_text(msg, "❌ မတွေ့တဲ့ Card ID: " + ", ".join(missing_ids))
     label = "ကတ်နာမည်အသစ်" if action == "name" else "Collection နာမည်အသစ်"
+    card_id_payload = ",".join(card_ids)
     prompt = await _safe_reply_text(
         msg,
-        f"🎴 Card: {html.escape(card['name'] or 'Unknown')} (ID: <code>{card_id}</code>)\n"
-        f"✏️ {label} ကို ဒီစာကို Reply ပြန်ပြီး ပို့ပေးပါ။",
+        f"🎴 Cards: <code>{html.escape(', '.join(card_ids))}</code>\n"
+        f"✏️ {label} တစ်ခုတည်းကို အားလုံးအတွက် သတ်မှတ်ပေးပါ။ ဒီစာကို Reply ပြန်ပြီး ပို့ပေးပါ။",
         parse_mode="HTML"
     )
     async with db_pool.acquire() as conn:
@@ -4651,7 +4605,7 @@ async def _start_card_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, a
             "VALUES ($1, $2, $3, $4, NOW()) ON CONFLICT (user_id) DO UPDATE SET "
             "action = EXCLUDED.action, card_id = EXCLUDED.card_id, "
             "prompt_message_id = EXCLUDED.prompt_message_id, created_at = NOW()",
-            user.id, action, card_id, prompt.message_id
+            user.id, action, card_id_payload, prompt.message_id
         )
 
 
@@ -4854,8 +4808,6 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         coin_value = "280000-300000"
     elif r == 'Monster':
         coin_value = "Not Set"
-    elif r == 'Birthday Special':
-        coin_value = "8000-10000"
     elif r == 'Raiden':
         coin_value = "170000-200000"
     elif r == 'Kryora':
@@ -5087,16 +5039,17 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if not new_value:
                     return await _safe_reply_text(msg, "❌ စာသားအလွတ် မဖြစ်ရပါ။")
                 async with db_pool.acquire() as conn:
+                    edit_ids = [item for item in str(edit_session["card_id"]).split(",") if item]
                     if edit_session["action"] == "name":
-                        await conn.execute("UPDATE cards SET name = $1 WHERE card_id = $2", new_value, edit_session["card_id"])
+                        await conn.execute("UPDATE cards SET name = $1 WHERE card_id = ANY($2::text[])", new_value, edit_ids)
                         label = "ကတ်နာမည်"
                     else:
-                        await conn.execute("UPDATE cards SET collection = $1 WHERE card_id = $2", new_value, edit_session["card_id"])
+                        await conn.execute("UPDATE cards SET collection = $1 WHERE card_id = ANY($2::text[])", new_value, edit_ids)
                         label = "Collection"
                     await conn.execute("DELETE FROM card_edit_sessions WHERE user_id = $1", user.id)
                 return await _safe_reply_text(
                     msg,
-                    f"✅ {label} ပြောင်းပြီးပါပြီ။\n🆔 Card ID: <code>{edit_session['card_id']}</code>\n✏️ {html.escape(new_value)}",
+                    f"✅ {label} ပြောင်းပြီးပါပြီ။\n🆔 Card IDs: <code>{html.escape(', '.join(edit_ids))}</code>\n✏️ {html.escape(new_value)}",
                     parse_mode="HTML"
                 )
 
@@ -5848,7 +5801,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await query.answer("ဒီလုပ်ဆောင်ချက်ကို Bot Admin ပဲ အသုံးပြုနိုင်ပါတယ်။", show_alert=True)
         payload = query.data[len("editrarity_"):]
         card_id, rarity = payload.rsplit("_", 1)
-        allowed = {"Beyond", "Monster", "Birthday Special", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"}
+        allowed = {"Beyond", "Monster", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"}
         if rarity not in allowed:
             return await query.answer("Rarity မမှန်ပါ။", show_alert=True)
         async with db_pool.acquire() as conn:
@@ -6443,7 +6396,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard = InlineKeyboardMarkup([
             [
                 InlineKeyboardButton("🪞 Superme", callback_data=f"khset_{user.id}_Beyond", style="primary"),
-                InlineKeyboardButton("🎀 Birthday Special", callback_data=f"khset_{user.id}_Birthday Special", style="primary")
+                InlineKeyboardButton("🧪 Monster", callback_data=f"khset_{user.id}_Monster", style="primary")
             ],
             [
                 InlineKeyboardButton("⚡ Crossverse", callback_data=f"khset_{user.id}_Raiden", style="primary"),
@@ -6576,17 +6529,14 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await query.answer("❌ This is not for you!", show_alert=True)
 
         text = f"""Hello {user.first_name}
-You can buy Legendary / Mystical / Divine / Rare / Birthday Special rarity cards here"""
+You can buy Legendary / Mystical / Divine / Rare rarity cards here"""
         keyboard = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("🎀 Birthday Special", callback_data=f"kshop_rarity_{user.id}_Birthday Special", style="primary"),
-                InlineKeyboardButton("⚜️ Divine", callback_data=f"kshop_rarity_{user.id}_Yugen", style="primary")
+                InlineKeyboardButton("⚜️ Divine", callback_data=f"kshop_rarity_{user.id}_Yugen", style="primary"),
+                InlineKeyboardButton("💮 Mystical", callback_data=f"kshop_rarity_{user.id}_Shinsei", style="primary")
             ],
             [
-                InlineKeyboardButton("💮 Mystical", callback_data=f"kshop_rarity_{user.id}_Shinsei", style="primary"),
-                InlineKeyboardButton("🟡 Legendary", callback_data=f"kshop_rarity_{user.id}_Kiwami", style="primary")
-            ],
-            [
+                InlineKeyboardButton("🟡 Legendary", callback_data=f"kshop_rarity_{user.id}_Kiwami", style="primary"),
                 InlineKeyboardButton("🟠 Rare", callback_data=f"kshop_rarity_{user.id}_Kami", style="primary")
             ]
         ])
@@ -6718,7 +6668,7 @@ Reply to a user's message and use:
 
         if user.id != allowed_uid:
             return await query.answer("❌ Not for you.", show_alert=True)
-        if rarity in ("Beyond", "Raiden", "Birthday Special") and user.id != ADMIN_ID:
+        if rarity in ("Beyond", "Raiden") and user.id != ADMIN_ID:
             return await query.answer("❌ Only the Bot Admin can add this rarity.", show_alert=True)
 
         card_info = None
@@ -6751,7 +6701,7 @@ Reply to a user's message and use:
         is_card_admin = card_info["is_card_admin"]
         
         # Beyond cards are admin-sale-only and must not appear in ordinary drops.
-        is_locked = (rarity == "Beyond")
+        is_locked = False
 
         async with db_pool.acquire() as conn:
             async with conn.transaction():
