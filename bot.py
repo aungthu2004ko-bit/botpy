@@ -277,6 +277,23 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
 # Database Connection Pool: start small and allow measured concurrency.
 db_pool = None
 
+
+def _title_case_words(value: str) -> str:
+    """Capitalize the first letter of each word for card/collection labels."""
+    return " ".join(part[:1].upper() + part[1:].lower() for part in str(value).strip().split())
+
+
+async def _is_card_admin_user(user_id: int) -> bool:
+    if user_id == ADMIN_ID:
+        return True
+    if not db_pool:
+        return False
+    async with db_pool.acquire() as conn:
+        return bool(await conn.fetchval(
+            "SELECT COALESCE(is_card_admin, FALSE) FROM users WHERE user_id = $1", user_id
+        ))
+
+
 async def _init_db_once():
     global db_pool, global_default_threshold
     db_pool = await asyncpg.create_pool(
@@ -429,6 +446,13 @@ async def _init_db_once():
                 payload TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+            CREATE TABLE IF NOT EXISTS card_edit_sessions (
+                user_id BIGINT PRIMARY KEY,
+                action TEXT NOT NULL CHECK (action IN ('name', 'collection')),
+                card_id TEXT NOT NULL,
+                prompt_message_id BIGINT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
             CREATE TABLE IF NOT EXISTS user_favorite_cards (
                 user_id BIGINT PRIMARY KEY,
                 card_id TEXT NOT NULL
@@ -493,69 +517,22 @@ async def _init_db_once():
             r = random.choices(["Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"], weights=[1, 30, 30, 30, 30], k=1)[0]
             await conn.execute("UPDATE cards SET rarity = $1 WHERE card_id = $2", r, c['card_id'])
 
-        collections_list = [
-            "🎞 Ope Ope No Mi [ 🩺]",
-            "🎞 Hito Hito No Mi [🌕]",
-            "🎞 Mera Mera No Mi [🔥]",
-            "🎞 Hana Hana No Mi [🌸]",
-            "🎞 Yomi Yomi No Mi [💀]",
-            "🎞 Tori Tori No Mi [🦅]",
-            "🎞 Yami Yami No Mi [🌑]",
-            "🎞 Sora Sora No Mi [☁️]",
-            "🎞 Kaze Kaze No Mi [🌪️]",
-            "🎞 Mizu Mizu No Mi [💧]",
-            "🎞 Kori Kori No Mi [❄️]",
-            "🎞 Tsuchi Tsuchi No Mi [🪨]",
-            "🎞 Kumo Kumo No Mi [🕸️]",
-            "🎞 Hikari Hikari No Mi [✨]",
-            "🎞 Kage Kage No Mi [🌘]",
-            "🎞 Rai Rai No Mi [⚡]",
-            "🎞 Niji Niji No Mi [🌈]",
-            "🎞 Tsuki Tsuki No Mi [🌙]",
-            "🎞 Taiyo Taiyo No Mi [☀️]",
-            "🎞 Mori Mori No Mi [🌳]",
-            "🎞 Bara Bara No Mi [🎈]",
-            "🎞 Toge Toge No Mi [🌵]",
-            "🎞 Hanaumi No Mi [🪷]",
-            "🎞 Kiba Kiba No Mi [🦷]",
-            "🎞 Hebi Hebi No Mi [🐍]",
-            "🎞 Neko Neko No Mi [🐈]",
-            "🎞 Inu Inu No Mi [🐕]",
-            "🎞 Kuma Kuma No Mi [🐻]",
-            "🎞 Kitsune Kitsune No Mi [🦊]",
-            "🎞 Tatsu Tatsu No Mi [🐉]",
-            "🎞 Kame Kame No Mi [🐢]",
-            "🎞 Hoshi Hoshi No Mi [⭐]",
-            "🎞 Umi Umi No Mi [🌊]",
-            "🎞 Shio Shio No Mi [🧂]",
-            "🎞 Ame Ame No Mi [🌧️]",
-            "🎞 Yuki Yuki No Mi [🌨️]",
-            "🎞 Kiri Kiri No Mi [🌫️]",
-            "🎞 Goro Goro No Mi [🔔]",
-            "🎞 Hibana Hibana No Mi [🧨]",
-            "🎞 Kemuri Kemuri No Mi [💨]",
-            "🎞 Mushi Mushi No Mi [🦋]",
-            "🎞 Tama Tama No Mi [🥚]",
-            "🎞 Kuri Kuri No Mi [🌰]",
-            "🎞 Suna Suna No Mi [🏜️]",
-            "🎞 Ishi Ishi No Mi [💎]",
-            "🎞 Gami Gami No Mi [📜]",
-            "🎞 Oni Oni No Mi [👹]",
-            "🎞 Tenshi Tenshi No Mi [👼]",
-            "🎞 Shishi Shishi No Mi [🦁]",
-            "🎞 Ryu Ryu No Mi [🦖]",
-            "🎞 Fukurou Fukurou No Mi [🦉]",
-            "🎞 Chou Chou No Mi [🐝]",
-            "🎞 Sakana Sakana No Mi [🐟]",
-            "🎞 Tako Tako No Mi [🐙]",
-            "🎞 Kani Kani No Mi [🦀]",
-            "🎞 Shima Shima No Mi [🏝️]",
-            "🎞 Yume Yume No Mi [💭]"
-        ]
-        unassigned_cards = await conn.fetch("SELECT card_id FROM cards WHERE collection IS NULL")
-        for uc in unassigned_cards:
-            rand_col = random.choice(collections_list)
-            await conn.execute("UPDATE cards SET collection = $1 WHERE card_id = $2", rand_col, uc['card_id'])
+        # One-time migration: clear every legacy collection value. The setting
+        # prevents this UPDATE from running again on every Railway restart.
+        collection_migration = await conn.fetchval(
+            "SELECT value FROM settings WHERE key = 'collections_reset_v1'"
+        )
+        if collection_migration != 'done':
+            result = await conn.execute(
+                "UPDATE cards SET collection = NULL WHERE collection IS NOT NULL"
+            )
+            await conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('collections_reset_v1', 'done') "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            )
+            print(f"[COLLECTION MIGRATION] Legacy collections cleared once: {result}")
+        else:
+            print("[COLLECTION MIGRATION] Already completed; skipping.")
 
         thresh_row = await conn.fetchrow("SELECT value FROM settings WHERE key='default_threshold'")
         if thresh_row:
@@ -1108,7 +1085,7 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     r = card.get('rarity', 'Ten')
     r_display = get_rarity_display(r)
-    col_name = card.get('collection') or "🎞 Ope Ope No Mi [ 🩺]"
+    col_name = card.get('collection') or "N/A"
 
     if r == 'Yugen':
         coin_value = "18000-28000"
@@ -1828,7 +1805,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         'file_id': drop['file_id'], 'rarity': drop['rarity'], 'collection': drop['collection']
     }
     rarity = get_rarity_display(card.get('rarity', 'Ten'))
-    collection = card.get('collection') or '🎞 Ope Ope No Mi [ 🩺]'
+    collection = card.get('collection') or 'N/A'
     caption = (f"🐣 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character\n\n"
                f"❀Cᴀʀᴅ - {_plain_text(html.escape(card['name']))}\n         ✿ {card['card_id']}\n"
                f"❀RARITY - {rarity}\n      ✿ {collection}")
@@ -2870,8 +2847,17 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await _safe_reply_text(update.effective_message, "❌ Reply to a photo or video with `/add [name]` or `/add [user_id]` (for Birthday Special / Superme)", parse_mode="Markdown")
 
     raw_args = update.message.text.partition(" ")[2].strip()
-    if not raw_args:
-        return await _safe_reply_text(update.effective_message, "❌ Usage: Reply to media with `/add [name]` or `/add [user_id]`", parse_mode="Markdown")
+    if "/" not in raw_args:
+        return await _safe_reply_text(
+            update.effective_message,
+            "❌ Collection မဖြစ်မနေထည့်ရပါမယ်။ ဥပမာ: `/add Luffy / One Piece` (ပုံ/ဗီဒီယိုကို Reply လုပ်ပါ)",
+            parse_mode="Markdown"
+        )
+    name_part, collection_part = raw_args.split("/", 1)
+    raw_args = name_part.strip()
+    collection_name = _title_case_words(collection_part)
+    if not raw_args or not collection_name:
+        return await _safe_reply_text(update.effective_message, "❌ ကတ်နာမည်နဲ့ Collection နှစ်ခုလုံး ထည့်ပေးပါ။ ဥပမာ: `/add Luffy / One Piece`", parse_mode="Markdown")
 
     is_birthday_add = False
     is_beyond_add = False
@@ -2931,67 +2917,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             c_type = "video"
         if c_type == "video":
             return await _safe_reply_text(update.effective_message, "❌ Video Card ကို Cataphract မှာသာ Add လုပ်နိုင်ပါတယ်။ /add [name] နဲ့ ပုံမှန် Add လုပ်ပါ။")
-
-        collections_list = [
-            "🎞 Ope Ope No Mi [ 🩺]",
-            "🎞 Hito Hito No Mi [🌕]",
-            "🎞 Mera Mera No Mi [🔥]",
-            "🎞 Hana Hana No Mi [🌸]",
-            "🎞 Yomi Yomi No Mi [💀]",
-            "🎞 Tori Tori No Mi [🦅]",
-            "🎞 Yami Yami No Mi [🌑]",
-            "🎞 Sora Sora No Mi [☁️]",
-            "🎞 Kaze Kaze No Mi [🌪️]",
-            "🎞 Mizu Mizu No Mi [💧]",
-            "🎞 Kori Kori No Mi [❄️]",
-            "🎞 Tsuchi Tsuchi No Mi [🪨]",
-            "🎞 Kumo Kumo No Mi [🕸️]",
-            "🎞 Hikari Hikari No Mi [✨]",
-            "🎞 Kage Kage No Mi [🌘]",
-            "🎞 Rai Rai No Mi [⚡]",
-            "🎞 Niji Niji No Mi [🌈]",
-            "🎞 Tsuki Tsuki No Mi [🌙]",
-            "🎞 Taiyo Taiyo No Mi [☀️]",
-            "🎞 Mori Mori No Mi [🌳]",
-            "🎞 Bara Bara No Mi [🎈]",
-            "🎞 Toge Toge No Mi [🌵]",
-            "🎞 Hanaumi No Mi [🪷]",
-            "🎞 Kiba Kiba No Mi [🦷]",
-            "🎞 Hebi Hebi No Mi [🐍]",
-            "🎞 Neko Neko No Mi [🐈]",
-            "🎞 Inu Inu No Mi [🐕]",
-            "🎞 Kuma Kuma No Mi [🐻]",
-            "🎞 Kitsune Kitsune No Mi [🦊]",
-            "🎞 Tatsu Tatsu No Mi [🐉]",
-            "🎞 Kame Kame No Mi [🐢]",
-            "🎞 Hoshi Hoshi No Mi [⭐]",
-            "🎞 Umi Umi No Mi [🌊]",
-            "🎞 Shio Shio No Mi [🧂]",
-            "🎞 Ame Ame No Mi [🌧️]",
-            "🎞 Yuki Yuki No Mi [🌨️]",
-            "🎞 Kiri Kiri No Mi [🌫️]",
-            "🎞 Goro Goro No Mi [🔔]",
-            "🎞 Hibana Hibana No Mi [🧨]",
-            "🎞 Kemuri Kemuri No Mi [💨]",
-            "🎞 Mushi Mushi No Mi [🦋]",
-            "🎞 Tama Tama No Mi [🥚]",
-            "🎞 Kuri Kuri No Mi [🌰]",
-            "🎞 Suna Suna No Mi [🏜️]",
-            "🎞 Ishi Ishi No Mi [💎]",
-            "🎞 Gami Gami No Mi [📜]",
-            "🎞 Oni Oni No Mi [👹]",
-            "🎞 Tenshi Tenshi No Mi [👼]",
-            "🎞 Shishi Shishi No Mi [🦁]",
-            "🎞 Ryu Ryu No Mi [🦖]",
-            "🎞 Fukurou Fukurou No Mi [🦉]",
-            "🎞 Chou Chou No Mi [🐝]",
-            "🎞 Sakana Sakana No Mi [🐟]",
-            "🎞 Tako Tako No Mi [🐙]",
-            "🎞 Kani Kani No Mi [🦀]",
-            "🎞 Shima Shima No Mi [🏝️]",
-            "🎞 Yume Yume No Mi [💭]"
-        ]
-        selected_collection = random.choice(collections_list)
+        selected_collection = collection_name
 
         async with db_pool.acquire() as conn:
             async with conn.transaction():
@@ -3064,67 +2990,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             c_type = "video"
         if c_type == "video":
             return await _safe_reply_text(update.effective_message, "❌ Video Card ကို Cataphract မှာသာ Add လုပ်နိုင်ပါတယ်။ /add [name] နဲ့ ပုံမှန် Add လုပ်ပါ။")
-
-        collections_list = [
-            "🎞 Ope Ope No Mi [ 🩺]",
-            "🎞 Hito Hito No Mi [🌕]",
-            "🎞 Mera Mera No Mi [🔥]",
-            "🎞 Hana Hana No Mi [🌸]",
-            "🎞 Yomi Yomi No Mi [💀]",
-            "🎞 Tori Tori No Mi [🦅]",
-            "🎞 Yami Yami No Mi [🌑]",
-            "🎞 Sora Sora No Mi [☁️]",
-            "🎞 Kaze Kaze No Mi [🌪️]",
-            "🎞 Mizu Mizu No Mi [💧]",
-            "🎞 Kori Kori No Mi [❄️]",
-            "🎞 Tsuchi Tsuchi No Mi [🪨]",
-            "🎞 Kumo Kumo No Mi [🕸️]",
-            "🎞 Hikari Hikari No Mi [✨]",
-            "🎞 Kage Kage No Mi [🌘]",
-            "🎞 Rai Rai No Mi [⚡]",
-            "🎞 Niji Niji No Mi [🌈]",
-            "🎞 Tsuki Tsuki No Mi [🌙]",
-            "🎞 Taiyo Taiyo No Mi [☀️]",
-            "🎞 Mori Mori No Mi [🌳]",
-            "🎞 Bara Bara No Mi [🎈]",
-            "🎞 Toge Toge No Mi [🌵]",
-            "🎞 Hanaumi No Mi [🪷]",
-            "🎞 Kiba Kiba No Mi [🦷]",
-            "🎞 Hebi Hebi No Mi [🐍]",
-            "🎞 Neko Neko No Mi [🐈]",
-            "🎞 Inu Inu No Mi [🐕]",
-            "🎞 Kuma Kuma No Mi [🐻]",
-            "🎞 Kitsune Kitsune No Mi [🦊]",
-            "🎞 Tatsu Tatsu No Mi [🐉]",
-            "🎞 Kame Kame No Mi [🐢]",
-            "🎞 Hoshi Hoshi No Mi [⭐]",
-            "🎞 Umi Umi No Mi [🌊]",
-            "🎞 Shio Shio No Mi [🧂]",
-            "🎞 Ame Ame No Mi [🌧️]",
-            "🎞 Yuki Yuki No Mi [🌨️]",
-            "🎞 Kiri Kiri No Mi [🌫️]",
-            "🎞 Goro Goro No Mi [🔔]",
-            "🎞 Hibana Hibana No Mi [🧨]",
-            "🎞 Kemuri Kemuri No Mi [💨]",
-            "🎞 Mushi Mushi No Mi [🦋]",
-            "🎞 Tama Tama No Mi [🥚]",
-            "🎞 Kuri Kuri No Mi [🌰]",
-            "🎞 Suna Suna No Mi [🏜️]",
-            "🎞 Ishi Ishi No Mi [💎]",
-            "🎞 Gami Gami No Mi [📜]",
-            "🎞 Oni Oni No Mi [👹]",
-            "🎞 Tenshi Tenshi No Mi [👼]",
-            "🎞 Shishi Shishi No Mi [🦁]",
-            "🎞 Ryu Ryu No Mi [🦖]",
-            "🎞 Fukurou Fukurou No Mi [🦉]",
-            "🎞 Chou Chou No Mi [🐝]",
-            "🎞 Sakana Sakana No Mi [🐟]",
-            "🎞 Tako Tako No Mi [🐙]",
-            "🎞 Kani Kani No Mi [🦀]",
-            "🎞 Shima Shima No Mi [🏝️]",
-            "🎞 Yume Yume No Mi [💭]"
-        ]
-        selected_collection = random.choice(collections_list)
+        selected_collection = collection_name
 
         async with db_pool.acquire() as conn:
             async with conn.transaction():
@@ -3161,16 +3027,12 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     card_id = None
     card_name = None
 
-    if "." in raw_args:
+    if "." in raw_args and raw_args.partition(".")[0].strip().isdigit():
         part1, _, part2 = raw_args.partition(".")
         card_id = part1.strip()
         card_name = part2.strip()
-        
-        if any(c.isalpha() for c in card_id):
-            return await _safe_reply_text(update.effective_message, 
-                "❌ Card ID ထဲတွင် English စာလုံးများ (Letters) ပါဝင်၍ မရပါ။ နံပတ် (Numbers) သာ ဖြစ်ရပါမည် (ဥပမာ - 02873)。",
-                parse_mode="HTML"
-            )
+        if not card_name:
+            return await _safe_reply_text(update.effective_message, "❌ ကတ်နာမည် မပါပါ။", parse_mode="HTML")
     else:
         async with db_pool.acquire() as conn:
             while True:
@@ -3180,6 +3042,8 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     card_id = rand_id
                     break
         card_name = raw_args
+
+    card_name = _title_case_words(card_name)
 
     if reply.photo:
         file_id = reply.photo[-1].file_id
@@ -3198,6 +3062,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "card_name": card_name,
         "type": c_type,
         "file_id": file_id,
+        "collection": collection_name,
         "is_card_admin": is_card_admin
     }
     # Persist the pending add so the rarity buttons still work after Railway restarts.
@@ -3283,74 +3148,11 @@ async def import_forwarded_card_log(update: Update, context: ContextTypes.DEFAUL
 
     card_id = field(r"^\s*(?:❝\s*)?ID\s*:\s*([0-9]+)\s*$")
     card_name = field(r"^\s*❀?\s*Card Name\s*:\s*(.+?)\s*$")
-    collection = field(r"^\s*📚?\s*Collection\s*:\s*(.+?)\s*$")
+    collection = None  # New import flow never carries forward legacy collection values.
     rarity_line = field(r"^\s*🌟?\s*Rarity\s*:\s*(.+?)\s*$")
 
     if not all((card_id, card_name, rarity_line)):
         return await _safe_reply_text(msg, "❌ Card Log ထဲက ID / Name / Rarity ကို မဖတ်နိုင်ပါ။ မူရင်း Log ကို Screenshot ပို့ပေးပါ။")
-
-    # If the old log has no Collection field, assign one from the bot's existing collection pool.
-    if not collection:
-        collections_list = [
-            "🎞 Ope Ope No Mi [ 🩺]",
-            "🎞 Hito Hito No Mi [🌕]",
-            "🎞 Mera Mera No Mi [🔥]",
-            "🎞 Hana Hana No Mi [🌸]",
-            "🎞 Yomi Yomi No Mi [💀]",
-            "🎞 Tori Tori No Mi [🦅]",
-            "🎞 Yami Yami No Mi [🌑]",
-            "🎞 Sora Sora No Mi [☁️]",
-            "🎞 Kaze Kaze No Mi [🌪️]",
-            "🎞 Mizu Mizu No Mi [💧]",
-            "🎞 Kori Kori No Mi [❄️]",
-            "🎞 Tsuchi Tsuchi No Mi [🪨]",
-            "🎞 Kumo Kumo No Mi [🕸️]",
-            "🎞 Hikari Hikari No Mi [✨]",
-            "🎞 Kage Kage No Mi [🌘]",
-            "🎞 Rai Rai No Mi [⚡]",
-            "🎞 Niji Niji No Mi [🌈]",
-            "🎞 Tsuki Tsuki No Mi [🌙]",
-            "🎞 Taiyo Taiyo No Mi [☀️]",
-            "🎞 Mori Mori No Mi [🌳]",
-            "🎞 Bara Bara No Mi [🎈]",
-            "🎞 Toge Toge No Mi [🌵]",
-            "🎞 Hanaumi No Mi [🪷]",
-            "🎞 Kiba Kiba No Mi [🦷]",
-            "🎞 Hebi Hebi No Mi [🐍]",
-            "🎞 Neko Neko No Mi [🐈]",
-            "🎞 Inu Inu No Mi [🐕]",
-            "🎞 Kuma Kuma No Mi [🐻]",
-            "🎞 Kitsune Kitsune No Mi [🦊]",
-            "🎞 Tatsu Tatsu No Mi [🐉]",
-            "🎞 Kame Kame No Mi [🐢]",
-            "🎞 Hoshi Hoshi No Mi [⭐]",
-            "🎞 Umi Umi No Mi [🌊]",
-            "🎞 Shio Shio No Mi [🧂]",
-            "🎞 Ame Ame No Mi [🌧️]",
-            "🎞 Yuki Yuki No Mi [🌨️]",
-            "🎞 Kiri Kiri No Mi [🌫️]",
-            "🎞 Goro Goro No Mi [🔔]",
-            "🎞 Hibana Hibana No Mi [🧨]",
-            "🎞 Kemuri Kemuri No Mi [💨]",
-            "🎞 Mushi Mushi No Mi [🦋]",
-            "🎞 Tama Tama No Mi [🥚]",
-            "🎞 Kuri Kuri No Mi [🌰]",
-            "🎞 Suna Suna No Mi [🏜️]",
-            "🎞 Ishi Ishi No Mi [💎]",
-            "🎞 Gami Gami No Mi [📜]",
-            "🎞 Oni Oni No Mi [👹]",
-            "🎞 Tenshi Tenshi No Mi [👼]",
-            "🎞 Shishi Shishi No Mi [🦁]",
-            "🎞 Ryu Ryu No Mi [🦖]",
-            "🎞 Fukurou Fukurou No Mi [🦉]",
-            "🎞 Chou Chou No Mi [🐝]",
-            "🎞 Sakana Sakana No Mi [🐟]",
-            "🎞 Tako Tako No Mi [🐙]",
-            "🎞 Kani Kani No Mi [🦀]",
-            "🎞 Shima Shima No Mi [🏝️]",
-            "🎞 Yume Yume No Mi [💭]"
-        ]
-        collection = random.choice(collections_list)
 
     rarity = None
     for candidate in ("Birthday Special", "Beyond", "Monster", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"):
@@ -3915,7 +3717,7 @@ async def render_kshop_card(query, context, user_id, rarity, index):
         global_drop_count = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1", card['card_id'])
 
     r_display = get_rarity_display(rarity)
-    col_name = card.get('collection') or "🎞 Ope Ope No Mi [ 🩺]"
+    col_name = card.get('collection') or "N/A"
 
     caption_text = f"""🎗 Card Information ♡
 
@@ -4003,7 +3805,7 @@ async def kgift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"❌ You do not own {amount} copy/copies of Card ID {html.escape(card_id)} ({html.escape(card['name'])}).")
             gift_cards.append({"card_id": str(card["card_id"]), "card_name": card["name"],
                 "type": card["type"], "file_id": card["file_id"],
-                "collection": card.get("collection") or "🎞 Ope Ope No Mi [ 🩺]", "amount": amount})
+                "collection": card.get("collection") or "N/A", "amount": amount})
 
     lines = ["🎁 Kachi Card Gift Transfer", "",
         f"👤 Sender: {get_mention(sender.id, sender.first_name)}",
@@ -4200,7 +4002,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
 
     collections_dict = {}
     for c in current_page_cards:
-        col = c.get('collection') or "🎞 Ope Ope No Mi [ 🩺]"
+        col = c.get('collection') or "N/A"
         if col not in collections_dict:
             collections_dict[col] = []
         collections_dict[col].append(c)
@@ -4670,7 +4472,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         for c in all_cards:
             r = c.get('rarity', 'Ten')
             r_display = get_rarity_display(r)
-            col_name = c.get('collection') or "🎞 Ope Ope No Mi [ 🩺]"
+            col_name = c.get('collection') or "N/A"
             title = f"{c['name']} ({c['card_id']})"[:64]
             description = f"ID: {c['card_id']} | Rarity: {r_display}"
 
@@ -4733,7 +4535,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         for c in user_cards:
             r = c.get('rarity', 'Ten')
             r_display = get_rarity_display(r)
-            col_name = c.get('collection') or "🎞 Ope Ope No Mi [ 🩺]"
+            col_name = c.get('collection') or "N/A"
             title = f"{c['name']} ({c['card_id']})"[:64]
             description = f"ID: {c['card_id']} | Rarity: {r_display}"
             amount_str = f" ({c['amount']}x)" if c['amount'] > 1 else ""
@@ -4852,9 +4654,50 @@ async def render_see_rarity_page(query, context, owner_id, rarity, page):
 
 
 @restricted_command
+async def _start_card_edit(update: Update, context: ContextTypes.DEFAULT_TYPE, action: str):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not await _is_card_admin_user(user.id):
+        return await _safe_reply_text(msg, "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။")
+    if not context.args:
+        command = "/edname" if action == "name" else "/cll"
+        return await _safe_reply_text(msg, f"အသုံးပြုပုံ: `{command} card_id`", parse_mode="Markdown")
+    card_id = context.args[0].strip()
+    async with db_pool.acquire() as conn:
+        card = await conn.fetchrow("SELECT card_id, name, collection FROM cards WHERE card_id = $1", card_id)
+    if not card:
+        return await _safe_reply_text(msg, f"❌ Card ID `{card_id}` မတွေ့ပါ။", parse_mode="Markdown")
+    label = "ကတ်နာမည်အသစ်" if action == "name" else "Collection နာမည်အသစ်"
+    prompt = await _safe_reply_text(
+        msg,
+        f"🎴 Card: {html.escape(card['name'] or 'Unknown')} (ID: <code>{card_id}</code>)\n"
+        f"✏️ {label} ကို ဒီစာကို Reply ပြန်ပြီး ပို့ပေးပါ။",
+        parse_mode="HTML"
+    )
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO card_edit_sessions (user_id, action, card_id, prompt_message_id, created_at) "
+            "VALUES ($1, $2, $3, $4, NOW()) ON CONFLICT (user_id) DO UPDATE SET "
+            "action = EXCLUDED.action, card_id = EXCLUDED.card_id, "
+            "prompt_message_id = EXCLUDED.prompt_message_id, created_at = NOW()",
+            user.id, action, card_id, prompt.message_id
+        )
+
+
+@restricted_command
+async def edname_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await _start_card_edit(update, context, "name")
+
+
+@restricted_command
+async def cll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    return await _start_card_edit(update, context, "collection")
+
+
+@restricted_command
 async def see_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
+    if not await _is_card_admin_user(update.effective_user.id):
+        return await _safe_reply_text(update.effective_message, "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။")
     await render_see_rarity_menu(
         update.effective_message, context, update.effective_user.id
     )
@@ -5033,7 +4876,7 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     r = card.get('rarity', 'Ten')
     r_display = get_rarity_display(r)
-    col_name = card.get('collection') or "🎞 Ope Ope No Mi [ 🩺]"
+    col_name = card.get('collection') or "N/A"
     lock_str = "\n🔒 Status: Locked" if card.get('is_locked') else ""
 
     if r == 'Beyond':
@@ -5258,6 +5101,35 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if msg.text and not msg.text.startswith("/"):
+        async with db_pool.acquire() as conn:
+            edit_session = await conn.fetchrow(
+                "SELECT action, card_id, prompt_message_id FROM card_edit_sessions WHERE user_id = $1",
+                user.id
+            )
+        if edit_session:
+            if not await _is_card_admin_user(user.id):
+                async with db_pool.acquire() as conn:
+                    await conn.execute("DELETE FROM card_edit_sessions WHERE user_id = $1", user.id)
+            else:
+                # Accept a reply to the bot prompt; also accept the next plain text message
+                # so the workflow remains usable on Telegram clients with reply UI issues.
+                new_value = _title_case_words(msg.text)
+                if not new_value:
+                    return await _safe_reply_text(msg, "❌ စာသားအလွတ် မဖြစ်ရပါ။")
+                async with db_pool.acquire() as conn:
+                    if edit_session["action"] == "name":
+                        await conn.execute("UPDATE cards SET name = $1 WHERE card_id = $2", new_value, edit_session["card_id"])
+                        label = "ကတ်နာမည်"
+                    else:
+                        await conn.execute("UPDATE cards SET collection = $1 WHERE card_id = $2", new_value, edit_session["card_id"])
+                        label = "Collection"
+                    await conn.execute("DELETE FROM card_edit_sessions WHERE user_id = $1", user.id)
+                return await _safe_reply_text(
+                    msg,
+                    f"✅ {label} ပြောင်းပြီးပါပြီ။\n🆔 Card ID: <code>{edit_session['card_id']}</code>\n✏️ {html.escape(new_value)}",
+                    parse_mode="HTML"
+                )
+
         pending_fav = pending_favorite_words.get(user.id)
         if pending_fav:
             value = msg.text.strip()
@@ -5540,7 +5412,7 @@ async def run_kbox_task(bot, chat_id, query, user_id, display_name):
 
         r = card.get('rarity', 'Ten')
         r_display = get_rarity_display(r)
-        col_name = card.get('collection') or "🎞 Ope Ope No Mi [ 🩺]"
+        col_name = card.get('collection') or "N/A"
 
         result_caption = f"""🎉 Congratulations! {get_mention(user_id, display_name)} You got a card!
 Card Name : {card['name']}
@@ -6650,7 +6522,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("see_menu_"):
         owner_id = int(data.split("_")[2])
-        if user.id != owner_id or user.id != ADMIN_ID:
+        if user.id != owner_id or not await _is_card_admin_user(user.id):
             return await query.answer("❌ Admin only.", show_alert=True)
         await render_see_rarity_menu(query, context, owner_id)
         return await query.answer()
@@ -6659,7 +6531,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = data.split("_", 3)
         owner_id = int(parts[2])
         rarity = parts[3]
-        if user.id != owner_id or user.id != ADMIN_ID:
+        if user.id != owner_id or not await _is_card_admin_user(user.id):
             return await query.answer("❌ Admin only.", show_alert=True)
         await render_see_rarity_page(query, context, owner_id, rarity, 0)
         return await query.answer()
@@ -6669,7 +6541,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         owner_id = int(parts[2])
         page = int(parts[3])
         rarity = parts[4]
-        if user.id != owner_id or user.id != ADMIN_ID:
+        if user.id != owner_id or not await _is_card_admin_user(user.id):
             return await query.answer("❌ Admin only.", show_alert=True)
         await render_see_rarity_page(query, context, owner_id, rarity, page)
         return await query.answer()
@@ -6829,7 +6701,7 @@ Reply to a user's message and use:
         pending_cc_channel_adds.pop(user.id, None)
         if not card_info:
             return await query.answer("❌ Card addition session expired. Please forward the card again.", show_alert=True)
-        selected_collection = "🎞 Ope Ope No Mi [ 🩺]"
+        selected_collection = None
         if (card_info["type"] == "video" and rarity != "Kryora") or (card_info["type"] != "video" and rarity == "Kryora"):
             return await query.answer("❌ Cataphract သည် Video Card သီးသန့်ဖြစ်ပါတယ်။", show_alert=True)
         is_locked = rarity == "Beyond"
@@ -6900,67 +6772,7 @@ Reply to a user's message and use:
         if (card_info["type"] == "video" and rarity != "Kryora") or (card_info["type"] != "video" and rarity == "Kryora"):
             return await query.answer("❌ Cataphract သည် Video Card သီးသန့်ဖြစ်ပါတယ်။", show_alert=True)
         card_info["rarity"] = rarity
-
-        collections_list = [
-            "🎞 Ope Ope No Mi [ 🩺]",
-            "🎞 Hito Hito No Mi [🌕]",
-            "🎞 Mera Mera No Mi [🔥]",
-            "🎞 Hana Hana No Mi [🌸]",
-            "🎞 Yomi Yomi No Mi [💀]",
-            "🎞 Tori Tori No Mi [🦅]",
-            "🎞 Yami Yami No Mi [🌑]",
-            "🎞 Sora Sora No Mi [☁️]",
-            "🎞 Kaze Kaze No Mi [🌪️]",
-            "🎞 Mizu Mizu No Mi [💧]",
-            "🎞 Kori Kori No Mi [❄️]",
-            "🎞 Tsuchi Tsuchi No Mi [🪨]",
-            "🎞 Kumo Kumo No Mi [🕸️]",
-            "🎞 Hikari Hikari No Mi [✨]",
-            "🎞 Kage Kage No Mi [🌘]",
-            "🎞 Rai Rai No Mi [⚡]",
-            "🎞 Niji Niji No Mi [🌈]",
-            "🎞 Tsuki Tsuki No Mi [🌙]",
-            "🎞 Taiyo Taiyo No Mi [☀️]",
-            "🎞 Mori Mori No Mi [🌳]",
-            "🎞 Bara Bara No Mi [🎈]",
-            "🎞 Toge Toge No Mi [🌵]",
-            "🎞 Hanaumi No Mi [🪷]",
-            "🎞 Kiba Kiba No Mi [🦷]",
-            "🎞 Hebi Hebi No Mi [🐍]",
-            "🎞 Neko Neko No Mi [🐈]",
-            "🎞 Inu Inu No Mi [🐕]",
-            "🎞 Kuma Kuma No Mi [🐻]",
-            "🎞 Kitsune Kitsune No Mi [🦊]",
-            "🎞 Tatsu Tatsu No Mi [🐉]",
-            "🎞 Kame Kame No Mi [🐢]",
-            "🎞 Hoshi Hoshi No Mi [⭐]",
-            "🎞 Umi Umi No Mi [🌊]",
-            "🎞 Shio Shio No Mi [🧂]",
-            "🎞 Ame Ame No Mi [🌧️]",
-            "🎞 Yuki Yuki No Mi [🌨️]",
-            "🎞 Kiri Kiri No Mi [🌫️]",
-            "🎞 Goro Goro No Mi [🔔]",
-            "🎞 Hibana Hibana No Mi [🧨]",
-            "🎞 Kemuri Kemuri No Mi [💨]",
-            "🎞 Mushi Mushi No Mi [🦋]",
-            "🎞 Tama Tama No Mi [🥚]",
-            "🎞 Kuri Kuri No Mi [🌰]",
-            "🎞 Suna Suna No Mi [🏜️]",
-            "🎞 Ishi Ishi No Mi [💎]",
-            "🎞 Gami Gami No Mi [📜]",
-            "🎞 Oni Oni No Mi [👹]",
-            "🎞 Tenshi Tenshi No Mi [👼]",
-            "🎞 Shishi Shishi No Mi [🦁]",
-            "🎞 Ryu Ryu No Mi [🦖]",
-            "🎞 Fukurou Fukurou No Mi [🦉]",
-            "🎞 Chou Chou No Mi [🐝]",
-            "🎞 Sakana Sakana No Mi [🐟]",
-            "🎞 Tako Tako No Mi [🐙]",
-            "🎞 Kani Kani No Mi [🦀]",
-            "🎞 Shima Shima No Mi [🏝️]",
-            "🎞 Yume Yume No Mi [💭]"
-        ]
-        selected_collection = random.choice(collections_list)
+        selected_collection = card_info.get("collection")
 
         card_id = card_info["card_id"]
         card_name = card_info["card_name"]
@@ -7205,7 +7017,7 @@ DOT_COMMANDS = {
     "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
     "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
     "k": reveal_spawn_name, "addadmin": addadmin_cmd, "unadmin": unadmin_cmd, "got": got_card_cmd,
-    "add": add_card_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
+    "add": add_card_cmd, "edname": edname_cmd, "cll": cll_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
     "lock": lock_card_cmd, "spw": spw_cmd, "tg": tg_start_cmd,
     "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
     "reset3x": reset3x_cmd, "fixcard": ttcard_cmd, "ttcard": ttcard_cmd,
@@ -7297,6 +7109,8 @@ def main():
     app.add_handler(CommandHandler("unadmin", unadmin_cmd))
     app.add_handler(CommandHandler("got", got_card_cmd))
     app.add_handler(CommandHandler("add", add_card_cmd))
+    app.add_handler(CommandHandler("edname", edname_cmd))
+    app.add_handler(CommandHandler("cll", cll_cmd))
     app.add_handler(CommandHandler("cad", cad_cmd))
     app.add_handler(CommandHandler("unlock", unlock_card_cmd))
     app.add_handler(CommandHandler("lock", lock_card_cmd))
