@@ -690,11 +690,11 @@ async def get_pre_kbox_weighted_card(conn, user_id):
 
 
 KBOX_TIERS = {
-    1: (2000, ["Ten", "Hoshi", "Kami"], "Kami"),
-    2: (5000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei"], "Shinsei"),
-    3: (7000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen"], "Yugen"),
-    4: (10000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden"], "Raiden"),
-    5: (25000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden", "Beyond"], "Beyond"),
+    1: (500, ["Ten", "Hoshi", "Kami"], "Kami"),
+    2: (1000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei"], "Shinsei"),
+    3: (2000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen"], "Yugen"),
+    4: (3500, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden"], "Raiden"),
+    5: (6500, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden", "Beyond"], "Beyond"),
 }
 KBOX_RARITY_WEIGHTS = {
     "Ten": 60, "Hoshi": 25, "Kami": 10, "Kiwami": 4,
@@ -4470,11 +4470,11 @@ async def kbox_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await _safe_reply_text(
             msg,
             "🎁 Kachi Box\n\n"
-            "/kbox 1 — 2,000 Kachi (Common မှ Rare)\n"
-            "/kbox 2 — 5,000 Kachi (Common မှ Mystical)\n"
-            "/kbox 3 — 7,000 Kachi (Common မှ Divine)\n"
-            "/kbox 4 — 10,000 Kachi (Common မှ Crossverse)\n"
-            "/kbox 5 — 25,000 Kachi (Common မှ Superme)\n\n"
+            "/kbox 1 — 500 Kachi (Common မှ Rare)\n"
+            "/kbox 2 — 1,000 Kachi (Common မှ Mystical)\n"
+            "/kbox 3 — 2,000 Kachi (Common မှ Divine)\n"
+            "/kbox 4 — 3,500 Kachi (Common မှ Crossverse)\n"
+            "/kbox 5 — 6,500 Kachi (Common မှ Superme)\n\n"
             "ဖွင့်လိုသော Box နံပါတ်ကို ရွေးပြီး ခေါ်ပါ။",
             parse_mode="HTML"
         )
@@ -4579,9 +4579,15 @@ async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await _safe_reply_text(msg, "❌ အနည်းဆုံး 1 ကတ် ရောင်းရပါမယ်။")
 
     price_ranges = {
-        "Ten": (200, 500), "Hoshi": (200, 500), "Kami": (300, 550),
-        "Kiwami": (300, 650), "Shinsei": (500, 800), "Yugen": (800, 1200),
-        "Raiden": (3000, 6000),
+        "Ten": (500, 1000),          # Common
+        "Hoshi": (600, 1100),        # Uncommon
+        "Kami": (800, 1200),         # Rare
+        "Kiwami": (1000, 2000),      # Legendary
+        "Shinsei": (2800, 4800),     # Mystical
+        "Yugen": (4600, 6999),       # Divine
+        "Monster": (5000, 8000),     # Monster
+        "Raiden": (6500, 8800),      # Crossverse
+        "Kryora": (8000, 12000),     # Cataphract
     }
     async with db_pool.acquire() as conn:
         async with conn.transaction():
