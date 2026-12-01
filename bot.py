@@ -372,6 +372,13 @@ async def _init_db_once():
                 claim_date DATE PRIMARY KEY,
                 settled_at BIGINT NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS gift_claims (
+                chat_id BIGINT NOT NULL,
+                user_id BIGINT NOT NULL,
+                card_id TEXT NOT NULL,
+                claimed_at BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (chat_id, user_id)
+            );
             CREATE TABLE IF NOT EXISTS daily_spawn_rewards (
                 claim_date DATE NOT NULL,
                 user_id BIGINT NOT NULL,
@@ -626,13 +633,17 @@ def get_rarity_display(r):
 
 # Rarity probabilities used only by /pre and /kbox.
 PRE_KBOX_RARITY_WEIGHTS = {
-    "Ten": 60,
-    "Hoshi": 25,
-    "Kami": 10,
-    "Kiwami": 4,
-    "Shinsei": 1.5,
-    "Yugen": 0.7,
-    "Kryora": 0.2,
+    # Increased high-rarity chances; these are relative weights, not percentages.
+    "Ten": 21,
+    "Hoshi": 20,
+    "Kami": 18,
+    "Kiwami": 14,
+    "Shinsei": 10,
+    "Yugen": 7,
+    "Monster": 5,
+    "Raiden": 3,
+    "Kryora": 1.5,
+    "Beyond": 0.5,
 }
 USER_CARD_MAX_PER_ID = None  # No per-card ownership cap
 
@@ -681,8 +692,10 @@ KBOX_TIERS = {
     5: (6500, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden", "Beyond"], "Beyond"),
 }
 KBOX_RARITY_WEIGHTS = {
-    "Ten": 60, "Hoshi": 25, "Kami": 10, "Kiwami": 4,
-    "Shinsei": 1.5, "Yugen": 0.7, "Raiden": 0.15, "Beyond": 0.02,
+    # Higher rarities have a noticeably better chance in every eligible box.
+    "Ten": 30, "Hoshi": 22, "Kami": 18, "Kiwami": 13,
+    "Shinsei": 9, "Yugen": 6, "Raiden": 1.5, "Beyond": 0.5,
+    "Kryora": 1.0, "Monster": 2.0,
 }
 
 async def get_kbox_tier_card(conn, user_id, allowed_rarities):
@@ -957,16 +970,16 @@ async def get_weighted_random_card(conn):
     # Pick the rarity first, then a random card within that rarity. This keeps
     # rarity odds stable even when one rarity contains more cards than another.
     rarity_weights = {
-        'Beyond': 0.05,    # 🪞 Superme
-        'Kryora': 0.30,    # ✨ Cataphract
-        'Raiden': 0.70,    # ⚡ Crossverse
-        'Monster': 1.50,   # 🧪 Monster
-        'Yugen': 3,        # ⚜️ Divine
-        'Shinsei': 6,      # 💮 Mystical
-        'Kiwami': 11,      # 🟡 Legendary
-        'Kami': 18,        # 🟠 Rare
-        'Hoshi': 25,       # 🟣 Uncommon
-        'Ten': 35,         # 🔵 Common
+        'Beyond': 0.5,     # 🪞 Superme
+        'Kryora': 1.5,     # ✨ Cataphract
+        'Raiden': 3,       # ⚡ Crossverse
+        'Monster': 5,      # 🧪 Monster
+        'Yugen': 7,        # Divine
+        'Shinsei': 10,     # Mystical
+        'Kiwami': 14,      # Legendary
+        'Kami': 18,        # Rare
+        'Hoshi': 20,       # Uncommon
+        'Ten': 21,         # Common
     }
     cards_by_rarity = {}
     for card in all_cards:
@@ -1029,6 +1042,119 @@ async def check_main_group_restriction(update: Update, context: ContextTypes.DEF
                 pass
             return False
     return True
+
+# Configure the single group allowed to use the one-time Global Gift.
+async def giftgp_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return await _safe_reply_text(msg, "❌ ဒီ command ကို Bot Admin တစ်ယောက်တည်းသာ သုံးနိုင်ပါတယ်။")
+    if len(context.args) != 1:
+        return await _safe_reply_text(
+            msg,
+            "အသုံးပြုပုံ: /giftgp <Public Group Link သို့မဟုတ် Group ID>\n"
+            "ဥပမာ: /giftgp https://t.me/YourGroup\n"
+            "သို့မဟုတ် /giftgp -1001234567890"
+        )
+
+    target = context.args[0].strip()
+    try:
+        if target.startswith("https://t.me/") or target.startswith("http://t.me/"):
+            tail = target.split("t.me/", 1)[1].strip("/")
+            if not tail or tail.startswith("+") or tail.startswith("joinchat/"):
+                return await _safe_reply_text(msg, "❌ Public Group Link သို့မဟုတ် Group ID ကိုသာ ထည့်ပေးပါ။")
+            username = tail.split("/", 1)[0].split("?", 1)[0]
+            target_chat = await context.bot.get_chat("@" + username.lstrip("@"))
+        elif target.startswith("@"):
+            target_chat = await context.bot.get_chat(target)
+        else:
+            target_chat = await context.bot.get_chat(int(target))
+
+        if target_chat.type not in ("group", "supergroup"):
+            return await _safe_reply_text(msg, "❌ ထည့်ထားတဲ့ Link / ID က Group မဟုတ်ပါဘူး။")
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('global_gift_group_id', $1) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                str(target_chat.id)
+            )
+        group_label = f"@{target_chat.username}" if target_chat.username else (target_chat.title or str(target_chat.id))
+        await _safe_reply_text(msg, f"✅ Global Gift Group သတ်မှတ်ပြီးပါပြီ။\nGroup: {html.escape(group_label)}\nID: <code>{target_chat.id}</code>", parse_mode="HTML")
+    except (ValueError, TelegramError) as e:
+        print(f"/giftgp resolve failed: {type(e).__name__}: {e}")
+        await _safe_reply_text(msg, "❌ Group Link / ID ကို မသိနိုင်ပါ။ Public Group Link သို့မဟုတ် မှန်ကန်တဲ့ Group ID ထည့်ပါ။ Bot ကို အဲ့ဒီ Group ထဲထည့်ထားဖို့လည်း လိုပါတယ်။")
+    except Exception as e:
+        print(f"/giftgp failed: {type(e).__name__}: {e}")
+        await _safe_reply_text(msg, "❌ Group သတ်မှတ်ရာမှာ အမှားဖြစ်နေပါတယ်။")
+
+
+async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    chat = update.effective_chat
+    msg = update.effective_message
+    if not user or not chat or chat.type not in ("group", "supergroup"):
+        return await _safe_reply_text(msg, "❌ /gift ကို သတ်မှတ်ထားတဲ့ Group ထဲမှာပဲ သုံးနိုင်ပါတယ်။")
+
+    async with db_pool.acquire() as conn:
+        configured_group = await conn.fetchval(
+            "SELECT value FROM settings WHERE key = 'global_gift_group_id'"
+        )
+    if not configured_group or str(chat.id) != str(configured_group):
+        return await _safe_reply_text(msg, "❌ ဒီ Group မှာ Global Gift မဖွင့်ထားပါဘူး။")
+
+    await register_user_group(user, chat, context)
+    try:
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                card = await conn.fetchrow(
+                    "SELECT card_id, name, type, file_id, rarity, collection "
+                    "FROM cards ORDER BY RANDOM() LIMIT 1"
+                )
+                if not card:
+                    return await _safe_reply_text(msg, "❌ Gift ပေးဖို့ ကဒ်မရှိသေးပါဘူး။")
+
+                claimed = await conn.fetchval(
+                    "INSERT INTO gift_claims (chat_id, user_id, card_id, claimed_at) "
+                    "VALUES ($1, $2, $3, $4) ON CONFLICT (chat_id, user_id) DO NOTHING "
+                    "RETURNING user_id",
+                    chat.id, user.id, card["card_id"], int(time.time())
+                )
+                if not claimed:
+                    return await _safe_reply_text(msg, "🎁 ဒီ Group မှာ Gift ကို ရယူပြီးသားပါ။ User တစ်ယောက် တစ်ကဒ်ပဲ ရယူနိုင်ပါတယ်။")
+
+                await add_user_card_with_limit(conn, user.id, card["card_id"], 1)
+                global_count = await conn.fetchval(
+                    "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1",
+                    card["card_id"]
+                )
+
+        display_name = user.full_name or user.first_name or "User"
+        collection = html.escape((card.get("collection") or "N/A").strip())
+        card_name = html.escape(card.get("name") or "Unknown")
+        rarity = get_rarity_display(card.get("rarity") or "Ten")
+        caption = (
+            "🎁 <b>Global Gift</b>\n\n"
+            f"Character Name : {card_name}\n"
+            f"ID : <code>{html.escape(str(card['card_id']))}</code>\n"
+            f"{collection} / {rarity}\n"
+            f"Gift ဖောက်သူ : {get_mention(user.id, display_name)}\n\n"
+            f"Global Drop - {global_count}"
+        )
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("Harem ❄️", switch_inline_query_current_chat=f"harem.{user.id}", style="success")
+        ]])
+        try:
+            if card.get("type") == "photo":
+                await msg.reply_photo(card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard, allow_sending_without_reply=True)
+            else:
+                await msg.reply_video(card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard, allow_sending_without_reply=True)
+        except Exception as media_error:
+            print(f"Global gift media send failed: {type(media_error).__name__}: {media_error}")
+            await _safe_reply_text(msg, caption, parse_mode="HTML", reply_markup=keyboard)
+    except Exception as e:
+        print(f"/gift failed: {type(e).__name__}: {e}")
+        await _safe_reply_text(msg, "❌ Gift ပေးရာမှာ အမှားဖြစ်နေပါတယ်။ ခဏနေမှ ထပ်စမ်းပါ။")
+
 
 # /pre Command Implementation (Monster, Crossverse and Superme are excluded)
 @restricted_command
@@ -2771,7 +2897,7 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for rank, row in enumerate(rows, 1):
                 prefix = medals[rank - 1] if rank <= 3 else f"{rank}"
                 lines.append(
-                    f"{prefix} {get_mention(row['user_id'], row['name'])} 🎁{rewards[rank - 1] // 1000}k"
+                    f"{prefix} {get_mention(row['user_id'], row['name'])} — 🎴 {row['total_catches']} Cards  🎁{rewards[rank - 1] // 1000}k"
                 )
         else:
             lines.append("ဒီနေ့ ကတ်ကောက်ထားသူ မရှိသေးပါ။")
@@ -4781,6 +4907,45 @@ async def render_cardlist_page(update_or_query, context: ContextTypes.DEFAULT_TY
         except Exception:
             pass
 
+async def render_collection_page(target, page=0):
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT DISTINCT TRIM(collection) AS collection
+            FROM cards
+            WHERE collection IS NOT NULL AND TRIM(collection) <> ''
+            ORDER BY TRIM(collection) ASC
+        """)
+    page_size = 10
+    total = len(rows)
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(int(page), pages - 1))
+    chunk = rows[page * page_size:(page + 1) * page_size]
+    lines = ["🧊 COLLECTION LIST", "━━━━━━━━━━━━━━━━━━", ""]
+    if chunk:
+        for index, row in enumerate(chunk, start=page * page_size + 1):
+            lines.append(f"{index}. {html.escape(row['collection'])}")
+    else:
+        lines.append("Collection မရှိသေးပါ။")
+    lines.extend(["", f"Page {page + 1}/{pages}", f"Total: {total} Collections"])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"collection_page_{page - 1}"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"collection_page_{page + 1}"))
+    markup = InlineKeyboardMarkup([nav]) if nav else None
+    if isinstance(target, Update):
+        return await _safe_reply_text(target.effective_message, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
+    return await target.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=markup)
+
+
+@restricted_command
+async def collection_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not await _is_card_admin_user(user.id):
+        return await _safe_reply_text(update.effective_message, "❌ ဒီ Command ကို Bot Admin နဲ့ Card Admin တွေပဲ အသုံးပြုနိုင်ပါတယ်။")
+    return await render_collection_page(update, page=0)
+
+
 @restricted_command
 async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_force_join(update, context):
@@ -4852,7 +5017,7 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     caption_text = f"""🦋 Here We Go Character Information !
 
-<b>{html.escape(str(col_name))}</b>
+🧊{html.escape(str(col_name))}
 ━━━━━━━━━━━━━━━━━━
 {card['card_id']} - {card['name']}
 [ {get_rarity_emoji(r)} · {r_display} ]
@@ -5814,6 +5979,15 @@ async def kbet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query and query.data and query.data.startswith("collection_page_"):
+        if not await _is_card_admin_user(query.from_user.id):
+            return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
+        try:
+            page = int(query.data.rsplit("_", 1)[1])
+        except (TypeError, ValueError):
+            return await query.answer("Page မမှန်ပါ။", show_alert=True)
+        await query.answer()
+        return await render_collection_page(query, page=page)
     if query and query.data and query.data.startswith("editraritycancel_"):
         await query.answer("Cancelled")
         try: await query.edit_message_reply_markup(reply_markup=None)
@@ -6962,13 +7136,13 @@ async def application_error_handler(update: object, context: ContextTypes.DEFAUL
 
 # Accept the same bot commands with either /command or .command prefixes.
 DOT_COMMANDS = {
-    "start": start_cmd, "pre": pre_cmd, "kc": check_kc_cmd,
+    "start": start_cmd, "pre": pre_cmd, "gift": gift_cmd, "giftgp": giftgp_cmd, "kc": check_kc_cmd,
     "kprofile": kprofile_cmd, "khmode": khmode_cmd, "resethmode": resethmode_cmd,
     "mm": mm_cmd, "kname": kname_cmd, "kachi": kachi_cmd, "myre": myre_cmd,
     "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "kbox": kbox_cmd, "ksell": ksell_cmd,
     "kdaily": kdaily_cmd, "edit": edit_card_rarity_cmd,
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
-    "card": card_detail_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
+    "card": card_detail_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
     "kclist": kclist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
     "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd,
@@ -7023,6 +7197,8 @@ def main():
     # Public User Commands
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("pre", pre_cmd))
+    app.add_handler(CommandHandler("gift", gift_cmd))
+    app.add_handler(CommandHandler("giftgp", giftgp_cmd))
     app.add_handler(CommandHandler("kc", check_kc_cmd))
     app.add_handler(CommandHandler("kprofile", kprofile_cmd))
     app.add_handler(CommandHandler("khmode", khmode_cmd))
@@ -7042,6 +7218,7 @@ def main():
     app.add_handler(CommandHandler("kgift", kgift_cmd))
     app.add_handler(CommandHandler("rngift", rngift_cmd))
     app.add_handler(CommandHandler("card", card_detail_cmd))
+    app.add_handler(CommandHandler("collection", collection_cmd))
     app.add_handler(CommandHandler("ktop", ktop_cmd))
     app.add_handler(CommandHandler("dailytop", dailytop_cmd))
     app.add_handler(CommandHandler("kredeem", redeem_code_cmd))
