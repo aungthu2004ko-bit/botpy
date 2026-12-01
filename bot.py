@@ -633,17 +633,18 @@ def get_rarity_display(r):
 
 # Rarity probabilities used only by /pre and /kbox.
 PRE_KBOX_RARITY_WEIGHTS = {
-    # Increased high-rarity chances; these are relative weights, not percentages.
-    "Ten": 21,
-    "Hoshi": 20,
+    # Higher rarities receive substantially more weight than before.
+    # Relative weights: total 100 across all available rarities.
+    "Ten": 18,
+    "Hoshi": 17,
     "Kami": 18,
-    "Kiwami": 14,
-    "Shinsei": 10,
-    "Yugen": 7,
-    "Monster": 5,
-    "Raiden": 3,
-    "Kryora": 1.5,
-    "Beyond": 0.5,
+    "Kiwami": 15,
+    "Shinsei": 11,
+    "Yugen": 8,
+    "Monster": 6,
+    "Raiden": 4,
+    "Kryora": 2,
+    "Beyond": 1,
 }
 USER_CARD_MAX_PER_ID = None  # No per-card ownership cap
 
@@ -692,10 +693,10 @@ KBOX_TIERS = {
     5: (6500, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden", "Beyond"], "Beyond"),
 }
 KBOX_RARITY_WEIGHTS = {
-    # Higher rarities have a noticeably better chance in every eligible box.
-    "Ten": 30, "Hoshi": 22, "Kami": 18, "Kiwami": 13,
-    "Shinsei": 9, "Yugen": 6, "Raiden": 1.5, "Beyond": 0.5,
-    "Kryora": 1.0, "Monster": 2.0,
+    # Higher rarities have increased odds within each box's existing rarity ceiling.
+    "Ten": 18, "Hoshi": 17, "Kami": 18, "Kiwami": 15,
+    "Shinsei": 11, "Yugen": 8, "Raiden": 5, "Beyond": 2,
+    "Kryora": 3, "Monster": 4,
 }
 
 async def get_kbox_tier_card(conn, user_id, allowed_rarities):
@@ -789,6 +790,8 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     restriction = await get_user_restriction_status(user.id)
     if not restriction:
+        if not await check_force_join(update, context):
+            raise ApplicationHandlerStop
         return
     kind, until_ts = restriction
     if kind == "spam":
@@ -970,16 +973,16 @@ async def get_weighted_random_card(conn):
     # Pick the rarity first, then a random card within that rarity. This keeps
     # rarity odds stable even when one rarity contains more cards than another.
     rarity_weights = {
-        'Beyond': 0.5,     # 🪞 Superme
-        'Kryora': 1.5,     # ✨ Cataphract
-        'Raiden': 3,       # ⚡ Crossverse
-        'Monster': 5,      # 🧪 Monster
-        'Yugen': 7,        # Divine
-        'Shinsei': 10,     # Mystical
-        'Kiwami': 14,      # Legendary
-        'Kami': 18,        # Rare
-        'Hoshi': 20,       # Uncommon
-        'Ten': 21,         # Common
+        'Beyond': 1,       # 🪞 Superme
+        'Kryora': 2,      # ✨ Cataphract
+        'Raiden': 4,      # ⚡ Crossverse
+        'Monster': 6,     # 🧪 Monster
+        'Yugen': 8,       # Divine
+        'Shinsei': 11,    # Mystical
+        'Kiwami': 15,     # Legendary
+        'Kami': 18,       # Rare
+        'Hoshi': 17,      # Uncommon
+        'Ten': 18,        # Common
     }
     cards_by_rarity = {}
     for card in all_cards:
@@ -991,29 +994,44 @@ async def get_weighted_random_card(conn):
     return random.choice(cards_by_rarity[selected_rarity])
 
 async def check_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Require users to start the bot in private chat; admin is exempt."""
+    """Require membership in the main group; private /start is not required."""
     user = update.effective_user
     if not user or user.is_bot or user.id == ADMIN_ID:
         return True
-    chat = update.effective_chat
-    if chat and chat.type == "private":
-        return True
-    async with db_pool.acquire() as conn:
-        started = await conn.fetchval(
-            "SELECT COALESCE(started_in_pm, FALSE) FROM users WHERE user_id = $1",
-            user.id
+
+    # Cache this update's result to avoid duplicate Telegram API calls from
+    # commands that already perform their own force-join check.
+    cache = context.user_data
+    update_id = getattr(update, "update_id", None)
+    if cache.get("_force_join_update_id") == update_id:
+        return bool(cache.get("_force_join_allowed", False))
+
+    is_member = False
+    try:
+        member = await context.bot.get_chat_member("@Kachi_sGroup", user.id)
+        status = getattr(member, "status", "")
+        is_member = status in ("member", "administrator", "creator") or (
+            status == "restricted" and bool(getattr(member, "is_member", False))
         )
-    if started:
+    except Exception as e:
+        print(f"Force join membership check failed for {user.id}: {type(e).__name__}: {e}")
+
+    cache["_force_join_update_id"] = update_id
+    cache["_force_join_allowed"] = is_member
+    if is_member:
         return True
-    bot_info = await context.bot.get_me()
+
     keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("Bot DM Start", url=f"https://t.me/{bot_info.username}?start=verify", style="success")
+        InlineKeyboardButton("🏰 Join Main Group", url=MAIN_GROUP_LINK, style="success")
     ]])
-    text = "💛Hello Bot dm မှာ start နှိပ်ပေးခြင်းဖြင့်ကူညီပြီး bot သုံးလို့ရပါတယ် 🖤"
+    text = (
+        "🔒 Bot ကို အသုံးပြုရန် Main Group ထဲ အရင်ဝင်ပေးပါ။\n"
+        "ဝင်ပြီးရင် လိုချင်တဲ့ Command ကို ပြန်ရိုက်နိုင်ပါတယ်။"
+    )
     if update.effective_message:
         await _safe_reply_text(update.effective_message, text, reply_markup=keyboard)
     elif update.callback_query:
-        await update.callback_query.answer("Bot DM မှာ Start နှိပ်ပေးပါ။", show_alert=True)
+        await update.callback_query.answer("Main Group ထဲဝင်ပြီးမှ Bot ကို အသုံးပြုနိုင်ပါတယ်။", show_alert=True)
     return False
 
 async def check_main_group_restriction(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -1156,7 +1174,7 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_reply_text(msg, "❌ Gift ပေးရာမှာ အမှားဖြစ်နေပါတယ်။ ခဏနေမှ ထပ်စမ်းပါ။")
 
 
-# /pre Command Implementation (Monster, Crossverse and Superme are excluded)
+# /pre Command Implementation (all configured rarities, including Monster, Crossverse and Superme)
 @restricted_command
 async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_force_join(update, context):
@@ -4078,7 +4096,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         clean_col_name = re.sub(r"\s+\[", "[", clean_col_name)
         owned_in_collection = collection_owned_counts.get(col_name, 0)
         total_in_collection = collection_total_counts.get(col_name, 0)
-        content_blocks.append(f"🍀{html.escape(clean_col_name)} ({owned_in_collection}/{total_in_collection})\n------------------------------------------")
+        content_blocks.append(f"🍀{html.escape(clean_col_name)} ({owned_in_collection}/{total_in_collection})\n━━━━━━━━━━━━━━━━━━")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
@@ -4509,6 +4527,8 @@ async def ksearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query
+    if not await check_force_join(update, context):
+        return await query.answer([], cache_time=0)
     text = query.query.strip()
     user_id = query.from_user.id
     user_name = query.from_user.first_name
@@ -5017,8 +5037,7 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     caption_text = f"""🦋 Here We Go Character Information !
 
-🧊{html.escape(str(col_name))}
-━━━━━━━━━━━━━━━━━━
+<b>🧊{html.escape(str(col_name))}</b>
 {card['card_id']} - {card['name']}
 [ {get_rarity_emoji(r)} · {r_display} ]
 
@@ -5208,6 +5227,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.message
     if not chat or not msg or not user or user.is_bot:
+        return
+    if not await check_force_join(update, context):
         return
 
     if msg.text and not msg.text.startswith("/"):
@@ -5979,6 +6000,8 @@ async def kbet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query and not await check_force_join(update, context):
+        return
     if query and query.data and query.data.startswith("collection_page_"):
         if not await _is_card_admin_user(query.from_user.id):
             return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
@@ -7170,6 +7193,8 @@ async def dot_command_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
     callback = DOT_COMMANDS.get(command.casefold())
     if callback is None:
+        return
+    if not await check_force_join(update, context):
         return
     previous_args = getattr(context, "args", None)
     context.args = raw_args.split() if raw_args else []
