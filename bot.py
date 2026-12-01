@@ -957,16 +957,16 @@ async def get_weighted_random_card(conn):
     # Pick the rarity first, then a random card within that rarity. This keeps
     # rarity odds stable even when one rarity contains more cards than another.
     rarity_weights = {
-        'Beyond': 0.01,    # 🪞 Superme (rarest; locks after 20 successful drops)
-        'Kryora': 0.06,    # ✨ Cataphract
-        'Raiden': 0.12,    # ⚡ Crossverse
-        'Monster': 0.25,   # 🧪 Monster
-        'Yugen': 0.8,      # ⚜️ Divine
-        'Shinsei': 2,      # 💮 Mystical
-        'Kiwami': 6,       # 🟡 Legendary
-        'Kami': 12,        # 🟠 Rare
+        'Beyond': 0.05,    # 🪞 Superme
+        'Kryora': 0.30,    # ✨ Cataphract
+        'Raiden': 0.70,    # ⚡ Crossverse
+        'Monster': 1.50,   # 🧪 Monster
+        'Yugen': 3,        # ⚜️ Divine
+        'Shinsei': 6,      # 💮 Mystical
+        'Kiwami': 11,      # 🟡 Legendary
+        'Kami': 18,        # 🟠 Rare
         'Hoshi': 25,       # 🟣 Uncommon
-        'Ten': 50,         # 🔵 Common
+        'Ten': 35,         # 🔵 Common
     }
     cards_by_rarity = {}
     for card in all_cards:
@@ -1598,6 +1598,26 @@ def normalize_character_answer(value: str) -> str:
     return " ".join(re.findall(r"[\w]+", value, flags=re.UNICODE))
 
 
+def matches_character_answer(card_name: str, requested: str) -> bool:
+    """Accept the full name, an '&'-separated component, or any word in a component."""
+    requested = normalize_character_answer(requested)
+    if not requested:
+        return False
+    full_name = normalize_character_answer(card_name)
+    if requested == full_name:
+        return True
+    components = [
+        normalize_character_answer(part)
+        for part in re.split(r"\s*&\s*", str(card_name or ""))
+    ]
+    components = [part for part in components if part]
+    if requested in components:
+        return True
+    if " " not in requested:
+        return any(requested in part.split() for part in components)
+    return False
+
+
 @restricted_command
 async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
@@ -1642,9 +1662,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                         # Match the typed name against every live spawn before falling back to newest.
                         drop = next(
-                            (r for r in rows if normalize_character_answer(r['card_name']) == requested
-                             or (len(requested.split()) == 1 and
-                                 normalize_character_answer(r['card_name']).split()[:1] == [requested])),
+                            (r for r in rows if matches_character_answer(r['card_name'], requested)),
                             None
                         )
                         # Check a matching already-claimed spawn before falling back to
@@ -1658,9 +1676,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             )
                             drop = next(
                                 (r for r in claimed_rows
-                                 if normalize_character_answer(r['card_name']) == requested
-                                 or (len(requested.split()) == 1 and
-                                     normalize_character_answer(r['card_name']).split()[:1] == [requested])),
+                                 if matches_character_answer(r['card_name'], requested)),
                                 None
                             )
                         if not drop and rows:
@@ -1679,9 +1695,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if local_items:
                         matched_local = next(
                             ((mid, d) for mid, d in reversed(local_items)
-                             if normalize_character_answer(d['card'].get('name', '')) == requested
-                             or (len(requested.split()) == 1 and
-                                 normalize_character_answer(d['card'].get('name', '')).split()[:1] == [requested])),
+                             if matches_character_answer(d['card'].get('name', ''), requested)),
                             None
                         )
                         if matched_local is None:
@@ -1689,9 +1703,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 (mid, d) for mid, d in active_card_drops.items()
                                 if d.get('chat_id') == chat.id and d.get('winner_id') is not None
                                 and d.get('expires_at', 0) > now
-                                and (normalize_character_answer(d.get('card', {}).get('name', '')) == requested
-                                     or (len(requested.split()) == 1 and
-                                         normalize_character_answer(d.get('card', {}).get('name', '')).split()[:1] == [requested]))
+                                and (matches_character_answer(d.get('card', {}).get('name', ''), requested))
                             ]
                             matched_local = max(local_claims, key=lambda item: item[0]) if local_claims else local_items[-1]
                         mid, local = matched_local
@@ -1723,9 +1735,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         (mid, d) for mid, d in active_card_drops.items()
                         if d.get('chat_id') == chat.id and d.get('winner_id') is not None
                         and d.get('expires_at', 0) > now
-                        and (normalize_character_answer(d.get('card', {}).get('name', '')) == requested
-                             or (len(requested.split()) == 1 and
-                                 normalize_character_answer(d.get('card', {}).get('name', '')).split()[:1] == [requested]))
+                        and (matches_character_answer(d.get('card', {}).get('name', ''), requested))
                     ]
                     if local_claims:
                         mid, local = max(local_claims, key=lambda item: item[0])
@@ -1746,9 +1756,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if drop['ended'] or float(drop['expires_at']) <= now:
                     return
 
-                expected = normalize_character_answer(drop['card_name'])
-                first_name = expected.split()[0] if expected else ''
-                if not (requested == expected or (' ' not in requested and requested == first_name)):
+                if not matches_character_answer(drop['card_name'], requested):
                     return await _safe_reply_text(msg, "❌ Wrong character name. Try again!")
 
                 claim_date = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6, minutes=30)).date()
@@ -1756,11 +1764,11 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     """INSERT INTO daily_spawn_claims (user_id, claim_date, count) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, claim_date)
                        DO UPDATE SET count = daily_spawn_claims.count + 1
-                       WHERE daily_spawn_claims.count < 35 RETURNING count""",
+                       WHERE daily_spawn_claims.count < 25 RETURNING count""",
                     user.id, claim_date
                 )
                 if not daily_claim:
-                    return await _safe_reply_text(msg, "⛔ You have reached today's 35 character catch limit. Please wait until tomorrow.")
+                    return await _safe_reply_text(msg, "⛔ You have reached today's 25 character catch limit. Please wait until tomorrow.")
                 await conn.execute(
                     """INSERT INTO user_cards (user_id, card_id, amount) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, card_id)
@@ -1818,9 +1826,24 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     rarity = get_rarity_display(card.get('rarity', 'Ten'))
     collection = card.get('collection') or 'N/A'
+    async with db_pool.acquire() as conn:
+        collection_progress = await conn.fetchrow(
+            """SELECT
+                   (SELECT COUNT(DISTINCT c.card_id)
+                    FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id
+                    WHERE uc.user_id = $1 AND uc.amount > 0
+                      AND COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') = $2) AS owned,
+                   (SELECT COUNT(*)
+                    FROM cards c
+                    WHERE COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') = $2) AS total""",
+            user.id, collection
+        )
+    collection_count = int(collection_progress['owned'] or 0) if collection_progress else 0
+    collection_total = int(collection_progress['total'] or 0) if collection_progress else 0
+    collection_label = f"{collection} ({collection_count}/{collection_total})"
     caption = (f"🐣 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character\n\n"
                f"❀Cᴀʀᴅ - {_plain_text(html.escape(card['name']))}\n         ✿ {card['card_id']}\n"
-               f"❀RARITY - {rarity}\n      ✿ {collection}")
+               f"❀RARITY - {rarity}\n      ✿ {html.escape(collection_label)}")
     async with db_pool.acquire() as conn:
         harem_total = await conn.fetchval(
             "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id=$1", user.id
@@ -3845,7 +3868,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
                 FROM user_cards uc 
                 JOIN cards c ON uc.card_id = c.card_id 
                 WHERE uc.user_id = $1 AND uc.amount > 0 AND c.rarity = $2
-                ORDER BY c.card_id ASC
+                ORDER BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') ASC, c.card_id ASC
             """, target_id, rarity_mode)
         else:
             user_card_rows = await conn.fetch("""
@@ -3853,7 +3876,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
                 FROM user_cards uc 
                 JOIN cards c ON uc.card_id = c.card_id 
                 WHERE uc.user_id = $1 AND uc.amount > 0
-                ORDER BY c.card_id ASC
+                ORDER BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') ASC, c.card_id ASC
             """, target_id)
 
     total_owned_sum = sum(c['amount'] for c in user_card_rows)
@@ -3863,7 +3886,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
             target_id
         )
 
-    per_page = 8
+    per_page = 10
     total_cards = len(user_card_rows)
     total_pages = (total_cards + per_page - 1) // per_page if total_cards > 0 else 1
     page = max(0, min(page, total_pages - 1))
@@ -3905,20 +3928,20 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
 
     collections_dict = {}
     for c in current_page_cards:
-        col = c.get('collection') or "N/A"
+        col = (str(c.get('collection') or "N/A").strip() or "N/A")
         if col not in collections_dict:
             collections_dict[col] = []
         collections_dict[col].append(c)
 
     async with db_pool.acquire() as conn:
         collection_owned_rows = await conn.fetch(
-            "SELECT COALESCE(c.collection, 'N/A') AS collection, COUNT(DISTINCT c.card_id) AS total "
+            "SELECT COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A') AS collection, COUNT(DISTINCT c.card_id) AS total "
             "FROM user_cards uc JOIN cards c ON c.card_id = uc.card_id "
-            "WHERE uc.user_id = $1 AND uc.amount > 0 GROUP BY COALESCE(c.collection, 'N/A')",
+            "WHERE uc.user_id = $1 AND uc.amount > 0 GROUP BY COALESCE(NULLIF(TRIM(c.collection), ''), 'N/A')",
             target_id
         )
         collection_total_rows = await conn.fetch(
-            "SELECT COALESCE(collection, 'N/A') AS collection, COUNT(*) AS total FROM cards GROUP BY COALESCE(collection, 'N/A')"
+            "SELECT COALESCE(NULLIF(TRIM(collection), ''), 'N/A') AS collection, COUNT(*) AS total FROM cards GROUP BY COALESCE(NULLIF(TRIM(collection), ''), 'N/A')"
         )
     collection_owned_counts = {row['collection']: int(row['total']) for row in collection_owned_rows}
     collection_total_counts = {row['collection']: int(row['total']) for row in collection_total_rows}
