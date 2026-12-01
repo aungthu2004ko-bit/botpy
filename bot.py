@@ -786,12 +786,14 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Commands addressed to another bot must not trigger this bot's spam warning.
     if addressed_username and own_username and addressed_username != own_username:
         return
+    # Force-join is a command gate only. Ordinary messages, callbacks and inline
+    # queries are intentionally not blocked by group membership.
+    if not await check_force_join(update, context):
+        raise ApplicationHandlerStop
     if command == "/kprofile":
         return
     restriction = await get_user_restriction_status(user.id)
     if not restriction:
-        if not await check_force_join(update, context):
-            raise ApplicationHandlerStop
         return
     kind, until_ts = restriction
     if kind == "spam":
@@ -4527,8 +4529,6 @@ async def ksearch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query
-    if not await check_force_join(update, context):
-        return await query.answer([], cache_time=0)
     text = query.query.strip()
     user_id = query.from_user.id
     user_name = query.from_user.first_name
@@ -5227,8 +5227,6 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.message
     if not chat or not msg or not user or user.is_bot:
-        return
-    if not await check_force_join(update, context):
         return
 
     if msg.text and not msg.text.startswith("/"):
@@ -6000,8 +5998,6 @@ async def kbet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if query and not await check_force_join(update, context):
-        return
     if query and query.data and query.data.startswith("collection_page_"):
         if not await _is_card_admin_user(query.from_user.id):
             return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
