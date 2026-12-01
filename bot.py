@@ -786,6 +786,23 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Commands addressed to another bot must not trigger this bot's spam warning.
     if addressed_username and own_username and addressed_username != own_username:
         return
+    # Only Kachi's registered commands are subject to Force Join.
+    # Ignore commands intended for other bots and unknown Telegram commands.
+    kachi_commands = {
+        "/start", "/pre", "/gift", "/giftgp", "/kc", "/kprofile",
+        "/khmode", "/resethmode", "/mm", "/kname", "/kachi", "/myre",
+        "/kslot", "/kdic", "/kbet", "/kbox", "/ksell", "/kdaily",
+        "/edit", "/kfav", "/kgift", "/rngift", "/card", "/collection",
+        "/ktop", "/dailytop", "/kredeem", "/kgtop", "/ksearch",
+        "/kclist", "/cardlist", "/seelock", "/see", "/send", "/admin",
+        "/kcreset", "/glist", "/stats", "/broadcast", "/kac", "/code",
+        "/k", "/addadmin", "/unadmin", "/got", "/add", "/edname",
+        "/cll", "/cad", "/unlock", "/lock", "/spw", "/tg", "/stoptg",
+        "/del", "/check", "/reset3x", "/fixcard", "/ttcard", "/mute",
+        "/ban", "/umute", "/unban",
+    }
+    if command not in kachi_commands:
+        return
     # Force-join is a command gate only. Ordinary messages, callbacks and inline
     # queries are intentionally not blocked by group membership.
     if not await check_force_join(update, context):
