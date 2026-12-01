@@ -957,16 +957,16 @@ async def get_weighted_random_card(conn):
     # Pick the rarity first, then a random card within that rarity. This keeps
     # rarity odds stable even when one rarity contains more cards than another.
     rarity_weights = {
-        'Beyond': 0.01,    # 🪞 Superme (rarest; locks after 20 successful drops)
-        'Kryora': 0.06,    # ✨ Cataphract
-        'Raiden': 0.12,    # ⚡ Crossverse
-        'Monster': 0.25,   # 🧪 Monster
-        'Yugen': 0.8,      # ⚜️ Divine
-        'Shinsei': 2,      # 💮 Mystical
-        'Kiwami': 6,       # 🟡 Legendary
-        'Kami': 12,        # 🟠 Rare
-        'Hoshi': 25,       # 🟣 Uncommon
-        'Ten': 50,         # 🔵 Common
+        'Beyond': 0.05,    # 🪞 Superme (rarest; locks after 20 successful drops)
+        'Kryora': 0.30,    # ✨ Cataphract
+        'Raiden': 0.70,    # ⚡ Crossverse
+        'Monster': 1.50,   # 🧪 Monster
+        'Yugen': 3,         # ⚜️ Divine
+        'Shinsei': 6,       # 💮 Mystical
+        'Kiwami': 11,       # 🟡 Legendary
+        'Kami': 18,         # 🟠 Rare
+        'Hoshi': 25,        # 🟣 Uncommon
+        'Ten': 35,          # 🔵 Common
     }
     cards_by_rarity = {}
     for card in all_cards:
@@ -1598,6 +1598,20 @@ def normalize_character_answer(value: str) -> str:
     return " ".join(re.findall(r"[\w]+", value, flags=re.UNICODE))
 
 
+def character_answer_matches(card_name: str, answer: str) -> bool:
+    """Accept the full character name or any individual name part."""
+    expected = normalize_character_answer(card_name)
+    requested = normalize_character_answer(answer)
+    if not expected or not requested:
+        return False
+    if requested == expected:
+        return True
+    # A single part such as Naruto or Hinata is valid for "Naruto & Hinata".
+    if len(requested.split()) == 1:
+        return requested in expected.split()
+    return False
+
+
 @restricted_command
 async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
@@ -1642,9 +1656,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         )
                         # Match the typed name against every live spawn before falling back to newest.
                         drop = next(
-                            (r for r in rows if normalize_character_answer(r['card_name']) == requested
-                             or (len(requested.split()) == 1 and
-                                 normalize_character_answer(r['card_name']).split()[:1] == [requested])),
+                            (r for r in rows if character_answer_matches(r['card_name'], requested)),
                             None
                         )
                         # Check a matching already-claimed spawn before falling back to
@@ -1658,9 +1670,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             )
                             drop = next(
                                 (r for r in claimed_rows
-                                 if normalize_character_answer(r['card_name']) == requested
-                                 or (len(requested.split()) == 1 and
-                                     normalize_character_answer(r['card_name']).split()[:1] == [requested])),
+                                 if character_answer_matches(r['card_name'], requested)),
                                 None
                             )
                         if not drop and rows:
@@ -1679,9 +1689,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if local_items:
                         matched_local = next(
                             ((mid, d) for mid, d in reversed(local_items)
-                             if normalize_character_answer(d['card'].get('name', '')) == requested
-                             or (len(requested.split()) == 1 and
-                                 normalize_character_answer(d['card'].get('name', '')).split()[:1] == [requested])),
+                             if character_answer_matches(d['card'].get('name', ''), requested)),
                             None
                         )
                         if matched_local is None:
@@ -1689,9 +1697,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 (mid, d) for mid, d in active_card_drops.items()
                                 if d.get('chat_id') == chat.id and d.get('winner_id') is not None
                                 and d.get('expires_at', 0) > now
-                                and (normalize_character_answer(d.get('card', {}).get('name', '')) == requested
-                                     or (len(requested.split()) == 1 and
-                                         normalize_character_answer(d.get('card', {}).get('name', '')).split()[:1] == [requested]))
+                                and (character_answer_matches(d.get('card', {}).get('name', ''), requested))
                             ]
                             matched_local = max(local_claims, key=lambda item: item[0]) if local_claims else local_items[-1]
                         mid, local = matched_local
@@ -1723,9 +1729,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         (mid, d) for mid, d in active_card_drops.items()
                         if d.get('chat_id') == chat.id and d.get('winner_id') is not None
                         and d.get('expires_at', 0) > now
-                        and (normalize_character_answer(d.get('card', {}).get('name', '')) == requested
-                             or (len(requested.split()) == 1 and
-                                 normalize_character_answer(d.get('card', {}).get('name', '')).split()[:1] == [requested]))
+                        and (character_answer_matches(d.get('card', {}).get('name', ''), requested))
                     ]
                     if local_claims:
                         mid, local = max(local_claims, key=lambda item: item[0])
@@ -1746,9 +1750,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if drop['ended'] or float(drop['expires_at']) <= now:
                     return
 
-                expected = normalize_character_answer(drop['card_name'])
-                first_name = expected.split()[0] if expected else ''
-                if not (requested == expected or (' ' not in requested and requested == first_name)):
+                if not character_answer_matches(drop['card_name'], requested):
                     return await _safe_reply_text(msg, "❌ Wrong character name. Try again!")
 
                 claim_date = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6, minutes=30)).date()
@@ -1756,11 +1758,11 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     """INSERT INTO daily_spawn_claims (user_id, claim_date, count) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, claim_date)
                        DO UPDATE SET count = daily_spawn_claims.count + 1
-                       WHERE daily_spawn_claims.count < 35 RETURNING count""",
+                       WHERE daily_spawn_claims.count < 25 RETURNING count""",
                     user.id, claim_date
                 )
                 if not daily_claim:
-                    return await _safe_reply_text(msg, "⛔ You have reached today's 35 character catch limit. Please wait until tomorrow.")
+                    return await _safe_reply_text(msg, "⛔ You have reached today's 25 character catch limit. Please wait until tomorrow.")
                 await conn.execute(
                     """INSERT INTO user_cards (user_id, card_id, amount) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, card_id)
@@ -1818,13 +1820,21 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     rarity = get_rarity_display(card.get('rarity', 'Ten'))
     collection = card.get('collection') or 'N/A'
-    caption = (f"🐣 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character\n\n"
-               f"❀Cᴀʀᴅ - {_plain_text(html.escape(card['name']))}\n         ✿ {card['card_id']}\n"
-               f"❀RARITY - {rarity}\n      ✿ {collection}")
     async with db_pool.acquire() as conn:
+        collection_owned = await conn.fetchval(
+            "SELECT COUNT(DISTINCT c.card_id) FROM user_cards uc JOIN cards c ON c.card_id=uc.card_id "
+            "WHERE uc.user_id=$1 AND uc.amount>0 AND COALESCE(c.collection, 'N/A')=$2",
+            user.id, collection
+        ) or 0
+        collection_total = await conn.fetchval(
+            "SELECT COUNT(*) FROM cards WHERE COALESCE(collection, 'N/A')=$1", collection
+        ) or 0
         harem_total = await conn.fetchval(
             "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id=$1", user.id
         ) or 0
+    caption = (f"🐣 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character\n\n"
+               f"❀Cᴀʀᴅ - {_plain_text(html.escape(card['name']))}\n         ✿ {card['card_id']}\n"
+               f"❀RARITY - {rarity}\n      ✿ {html.escape(str(collection))} ({collection_owned}/{collection_total})")
     keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(f'Harem❄ ({harem_total})', switch_inline_query_current_chat=f'harem.{user.id}', style="success")]])
     try:
         if card['type'] == 'photo':
@@ -3864,8 +3874,14 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         )
 
     per_page = 8
-    total_cards = len(user_card_rows)
-    total_pages = (total_cards + per_page - 1) // per_page if total_cards > 0 else 1
+    collections_dict = {}
+    for c in user_card_rows:
+        col = c.get('collection') or "N/A"
+        if col not in collections_dict:
+            collections_dict[col] = []
+        collections_dict[col].append(c)
+    collection_names = list(collections_dict.keys())
+    total_pages = (len(collection_names) + per_page - 1) // per_page if collection_names else 1
     page = max(0, min(page, total_pages - 1))
 
     text_header = (f"🎨Character Collector' {get_mention(target_id, display_name)}\n"
@@ -3901,14 +3917,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
 
     start_idx = page * per_page
     end_idx = start_idx + per_page
-    current_page_cards = user_card_rows[start_idx:end_idx]
-
-    collections_dict = {}
-    for c in current_page_cards:
-        col = c.get('collection') or "N/A"
-        if col not in collections_dict:
-            collections_dict[col] = []
-        collections_dict[col].append(c)
+    current_page_collections = collection_names[start_idx:end_idx]
 
     async with db_pool.acquire() as conn:
         collection_owned_rows = await conn.fetch(
@@ -3924,7 +3933,8 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
     collection_total_counts = {row['collection']: int(row['total']) for row in collection_total_rows}
 
     content_blocks = ["🍀Collection"]
-    for col_name, cards_in_col in collections_dict.items():
+    for col_name in current_page_collections:
+        cards_in_col = collections_dict[col_name]
         clean_col_name = re.sub(r"^🎞\s*", "", col_name).strip()
         clean_col_name = re.sub(r"\s+\[", "[", clean_col_name)
         owned_in_collection = collection_owned_counts.get(col_name, 0)
