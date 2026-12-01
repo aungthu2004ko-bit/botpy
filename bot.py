@@ -3873,15 +3873,21 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
             target_id
         )
 
-    per_page = 8
+    # Group cards by Collection first, then paginate by 10 cards (not 10 Collections).
+    # A Collection can continue onto the next page while keeping its own heading.
+    per_page = 10
     collections_dict = {}
     for c in user_card_rows:
         col = c.get('collection') or "N/A"
         if col not in collections_dict:
             collections_dict[col] = []
         collections_dict[col].append(c)
-    collection_names = list(collections_dict.keys())
-    total_pages = (len(collection_names) + per_page - 1) // per_page if collection_names else 1
+    grouped_cards = [
+        (col_name, card)
+        for col_name, cards_in_collection in collections_dict.items()
+        for card in cards_in_collection
+    ]
+    total_pages = (len(grouped_cards) + per_page - 1) // per_page if grouped_cards else 1
     page = max(0, min(page, total_pages - 1))
 
     text_header = (f"🎨Character Collector' {get_mention(target_id, display_name)}\n"
@@ -3917,7 +3923,10 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
 
     start_idx = page * per_page
     end_idx = start_idx + per_page
-    current_page_collections = collection_names[start_idx:end_idx]
+    current_page_cards = grouped_cards[start_idx:end_idx]
+    current_page_collections = {}
+    for col_name, card in current_page_cards:
+        current_page_collections.setdefault(col_name, []).append(card)
 
     async with db_pool.acquire() as conn:
         collection_owned_rows = await conn.fetch(
