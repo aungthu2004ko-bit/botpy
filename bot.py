@@ -525,11 +525,11 @@ async def _init_db_once():
         # Only Superme (Beyond) cards lock after 30 successful drops.
         # Every other rarity is explicitly kept unlocked.
         await conn.execute("UPDATE cards SET is_locked = (drop_catches >= 30) WHERE rarity = 'Beyond'")
-        await conn.execute("UPDATE cards SET is_locked = FALSE WHERE rarity <> 'Beyond' OR rarity IS NULL")
+        await conn.execute("UPDATE cards SET is_locked = FALSE WHERE (rarity <> 'Beyond' OR rarity IS NULL) AND rarity <> 'KNFT'")
 
         # Video cards belong exclusively to Kryora; Kryora must contain videos only.
-        await conn.execute("UPDATE cards SET rarity = 'Kryora' WHERE LOWER(COALESCE(type, '')) = 'video'")
-        await conn.execute("UPDATE cards SET rarity = 'Raiden' WHERE rarity = 'Kryora' AND LOWER(COALESCE(type, '')) <> 'video'")
+        await conn.execute("UPDATE cards SET rarity = 'Kryora' WHERE LOWER(COALESCE(type, '')) = 'video' AND rarity <> 'KNFT'")
+        await conn.execute("UPDATE cards SET rarity = 'Raiden' WHERE rarity = 'Kryora' AND LOWER(COALESCE(type, '')) <> 'video' AND rarity <> 'KNFT'")
 
         existing_cards = await conn.fetch("SELECT card_id, type FROM cards WHERE rarity IS NULL")
         for c in existing_cards:
@@ -599,6 +599,7 @@ async def init_db():
 
 def get_rarity_emoji(r):
     return {
+        'KNFT': "💠",
         'Beyond': "🪞",
         'Kryora': "✨",
         'Raiden': "⚡",
@@ -614,6 +615,7 @@ def get_rarity_emoji(r):
 
 def get_rarity_name(r):
     return {
+        'KNFT': 'KNFT',
         'Beyond': 'Superme',
         'Kryora': 'Cataphract',
         'Raiden': 'Crossverse',
@@ -980,9 +982,9 @@ def get_mention(user_id, name):
 
 async def get_weighted_random_card(conn):
     # Regular drops include unlocked Superme (rarest) and all normal rarities.
-    all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE")
+    all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'")
     if not all_cards:
-        all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE")
+        all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'")
         if not all_cards:
             return None
 
@@ -1586,12 +1588,14 @@ async def unlock_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     async with db_pool.acquire() as conn:
         if arg == "all":
-            await conn.execute("UPDATE cards SET is_locked = FALSE")
+            await conn.execute("UPDATE cards SET is_locked = FALSE WHERE rarity <> 'KNFT'")
             return await _safe_reply_text(update.effective_message, "🔓 All cards have been successfully unlocked!", parse_mode="HTML")
         else:
             card = await conn.fetchrow("SELECT name, rarity, is_locked FROM cards WHERE card_id = $1", context.args[0].strip())
             if not card:
                 return await _safe_reply_text(update.effective_message, f"❌ Card ID <code>{context.args[0].strip()}</code> not found.", parse_mode="HTML")
+            if card['rarity'] == "KNFT":
+                return await _safe_reply_text(update.effective_message, "❌ KNFT cards are permanently excluded from automatic drops.")
 
             if not card['is_locked']:
                 return await _safe_reply_text(update.effective_message, f"i️ Card ID <code>{context.args[0].strip()}</code> ({card['name']}) is already unlocked.", parse_mode="HTML")
@@ -1738,10 +1742,12 @@ async def spw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             card = await conn.fetchrow("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE card_id=$1", target_id)
             if not card:
                 return await _safe_reply_text(msg, f"❌ Card ID <code>{target_id}</code> not found in database.", parse_mode='HTML')
+            if card.get('rarity') == "KNFT":
+                return await _safe_reply_text(msg, "❌ KNFT cards cannot be dropped.")
             if card.get('is_locked'):
                 return await _safe_reply_text(msg, f"🔒 This {get_rarity_name(card.get('rarity'))} card is locked and cannot be dropped.")
         else:
-            cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection FROM cards WHERE is_locked = FALSE")
+            cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'")
             if not cards:
                 return await _safe_reply_text(msg, "❌ No cards available in database!")
             card = random.choice(cards)
@@ -3157,6 +3163,57 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await _safe_reply_text(update.effective_message, "❌ Reply to a photo or video with `/add [name]` or `/add beyond` (for Superme)", parse_mode="Markdown")
 
     raw_args = update.message.text.partition(" ")[2].strip()
+
+    # KNFT is a separate admin-sale-only card class, not a normal drop rarity.
+    # Syntax: /add Luffy / One Piece / 1234s (1-4 digits followed by lowercase s).
+    knft_parts = [part.strip() for part in raw_args.split("/")]
+    if raw_args.count("/") >= 2:
+        if len(knft_parts) != 3:
+            return await _safe_reply_text(update.effective_message, "❌ Usage: /add Luffy / One Piece / 1232s")
+        knft_name, knft_collection, knft_id = knft_parts
+        if not knft_name or not knft_collection:
+            return await _safe_reply_text(update.effective_message, "❌ Usage: /add Luffy / One Piece / 1232s")
+        if not re.fullmatch(r"\d{1,4}s", knft_id):
+            return await _safe_reply_text(update.effective_message, "❌ KNFT ID must contain 1–4 numbers and end with lowercase s. Example: 1232s")
+        knft_name = _title_case_words(knft_name)
+        knft_collection = _title_case_words(knft_collection)
+        knft_file_id = reply.photo[-1].file_id if reply.photo else reply.video.file_id
+        knft_type = "photo" if reply.photo else "video"
+        async with db_pool.acquire() as conn:
+            exists = await conn.fetchrow(
+                "SELECT card_id FROM cards WHERE card_id=$1 OR file_id=$2",
+                knft_id, knft_file_id
+            )
+            if exists:
+                return await _safe_reply_text(update.effective_message, f"⚠️ KNFT ID (<code>{html.escape(knft_id)}</code>) or media already exists.", parse_mode="HTML")
+            await conn.execute(
+                """INSERT INTO cards (card_id,name,type,file_id,rarity,collection,is_locked)
+                   VALUES ($1,$2,$3,$4,'KNFT',$5,TRUE)""",
+                knft_id, knft_name, knft_type, knft_file_id, knft_collection
+            )
+        log_text = (
+            "New KNFT card added successfully\n\n"
+            f"❀ Card Name : {html.escape(knft_name)}\n"
+            f"     ❝  ID : <code>{html.escape(knft_id)}</code>\n"
+            f"❀ Type : {knft_type.capitalize()}\n"
+            "🌟 Rarity : 💠 KNFT\n"
+            f"📚 Collection : {html.escape(knft_collection)}\n"
+            f"👤 Added By : {get_mention(user.id, user.first_name)}\n\n"
+            "Only Bot Admin sales. No automatic drops."
+        )
+        try:
+            if knft_type == "photo":
+                asyncio.create_task(context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=knft_file_id, caption=log_text, parse_mode="HTML"))
+            else:
+                asyncio.create_task(context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=knft_file_id, caption=log_text, parse_mode="HTML"))
+        except Exception as log_error:
+            print(f"KNFT card log failed: {type(log_error).__name__}: {log_error}")
+        return await _safe_reply_text(
+            update.effective_message,
+            f"✅ 💠 KNFT card added successfully!\n\n🆔 ID: <code>{html.escape(knft_id)}</code>\n🎴 Name: {html.escape(knft_name)}\n🌟 Rarity: 💠 KNFT\n📚 Collection: {html.escape(knft_collection)}\n🔒 Admin sales only — excluded from /pre and /kbox.",
+            parse_mode="HTML"
+        )
+
     if "/" not in raw_args:
         return await _safe_reply_text(
             update.effective_message,
@@ -3335,7 +3392,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     if c_type == "video":
         keyboard_rows.insert(0, [InlineKeyboardButton("✨ Cataphract (Video Only)", callback_data=f"addrarity_{user.id}_Kryora", style="primary")])
-    if user.id == ADMIN_ID and c_type != "video":
+    if c_type != "video":
         keyboard_rows.insert(0, [InlineKeyboardButton("🪞 Superme", callback_data=f"addrarity_{user.id}_Beyond", style="primary")])
         keyboard_rows.insert(1, [InlineKeyboardButton("⚡ Crossverse", callback_data=f"addrarity_{user.id}_Raiden", style="primary")])
 
@@ -3664,6 +3721,18 @@ async def cad_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             card = await conn.fetchrow("SELECT card_id, name, rarity FROM cards WHERE card_id = $1", card_id)
             if not card:
                 return await _safe_reply_text(msg, "❌ ဒီ Card ID ကို မတွေ့ပါ။")
+            # /cad is limited to Crossverse and lower rarities.
+            # Cataphract (Kryora), Superme (Beyond), and KNFT are excluded.
+            cad_allowed_rarities = {
+                "Raiden", "Monster", "Yugen", "Shinsei", "Kiwami",
+                "Kami", "Hoshi", "Ten"
+            }
+            if card["rarity"] not in cad_allowed_rarities:
+                return await _safe_reply_text(
+                    msg,
+                    "❌ /cad can only claim cards up to ⚡ Crossverse. "
+                    "Cataphract, Superme, and KNFT cards are not allowed."
+                )
             if not await add_user_card_with_limit(conn, user.id, card_id, amount):
                 return await _safe_reply_text(msg, "❌ ဒီကဒ်ကို ထည့်လို့မရပါ။")
             await conn.execute(
@@ -4483,6 +4552,63 @@ async def kbox_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 @restricted_command
+async def knft_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show details and the top eight owners of a KNFT card."""
+    if not await check_force_join(update, context):
+        return
+    msg = update.effective_message
+    if not context.args:
+        return await _safe_reply_text(msg, "Usage: /knft 1232s")
+    card_id = context.args[0].strip()
+    if not re.fullmatch(r"\d{1,4}s", card_id):
+        return await _safe_reply_text(msg, "❌ KNFT ID must be 1–4 numbers followed by lowercase s. Example: /knft 1111s")
+
+    async with db_pool.acquire() as conn:
+        card = await conn.fetchrow(
+            """SELECT card_id,name,type,file_id,rarity,collection
+               FROM cards WHERE card_id=$1 AND rarity='KNFT'""",
+            card_id
+        )
+        if not card:
+            return await _safe_reply_text(msg, f"❌ KNFT ID <code>{html.escape(card_id)}</code> not found.", parse_mode="HTML")
+        global_got = await conn.fetchval(
+            "SELECT COALESCE(SUM(amount),0) FROM user_cards WHERE card_id=$1", card_id
+        )
+        owners = await conn.fetch(
+            """SELECT u.user_id,u.name,uc.amount
+               FROM user_cards uc JOIN users u ON u.user_id=uc.user_id
+               WHERE uc.card_id=$1 AND uc.amount>0
+               ORDER BY uc.amount DESC,u.user_id ASC LIMIT 8""",
+            card_id
+        )
+
+    owner_lines = [
+        f"🧤 {get_mention(row['user_id'], row['name'] or 'Collector')} {int(row['amount'] or 0)}x"
+        for row in owners
+    ]
+    owner_lines.extend(["🧤"] * (8 - len(owner_lines)))
+    caption = (
+        "🎭 ' 𝐊𝐍𝐅𝐓 ᴄʜᴀʀᴀᴄᴛᴇʀ ɪɴғᴏʀᴍᴀᴛɪᴏɴ\n\n"
+        f"{html.escape(card['collection'] or 'N/A')}\n"
+        f"         𝐈𝐃 [◈{html.escape(card_id)}◈]\n"
+        " [ 💠 ✢ 💠 𝐊𝐍𝐅𝐓 ]\n\n"
+        f"🔎 Gʟᴏʙᴀʟ Got  - {int(global_got or 0)}\n\n"
+        "𝗠𝗼𝘀𝘁 𝗖𝗼𝗹𝗹𝗲𝗰𝘁𝗶𝗼𝗻 𝗢𝗳 𝗧𝗵𝗶𝘀 ' 𝐊𝐍𝐅𝐓\n"
+        "𝗖𝗵𝗮𝗿𝗮𝗰𝘁𝗲𝗿 🥡\n"
+        + "\n".join(owner_lines)
+        + "\n\nᴏɴʟʏ ˢᵉˡˡ ɴᴏ ᵈʀᵒᴘ"
+    )
+    try:
+        if card["type"] == "video":
+            await context.bot.send_video(chat_id=msg.chat_id, video=card["file_id"], caption=caption, parse_mode="HTML", reply_to_message_id=msg.message_id, allow_sending_without_reply=True)
+        else:
+            await context.bot.send_photo(chat_id=msg.chat_id, photo=card["file_id"], caption=caption, parse_mode="HTML", reply_to_message_id=msg.message_id, allow_sending_without_reply=True)
+    except Exception as exc:
+        print(f"/knft send failed: {type(exc).__name__}: {exc}")
+        await _safe_reply_text(msg, "❌ Could not display this KNFT card.")
+
+
+@restricted_command
 async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_force_join(update, context):
         return
@@ -4518,6 +4644,8 @@ async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not card:
                 return await _safe_reply_text(msg, "❌ Card ID မတွေ့ပါ။")
             rarity = card["rarity"] or "Ten"
+            if rarity == "KNFT":
+                return await _safe_reply_text(msg, "❌ KNFT cards are sold by the Bot Admin only.")
             if rarity == "Beyond":
                 return await _safe_reply_text(msg, "❌ Superme ကတ်ကို ရောင်းလို့မရပါ။")
             if rarity not in price_ranges:
@@ -6836,8 +6964,6 @@ Reply to a user's message and use:
 
         if user.id != allowed_uid:
             return await query.answer("❌ Not for you.", show_alert=True)
-        if rarity in ("Beyond", "Raiden") and user.id != ADMIN_ID:
-            return await query.answer("❌ Only the Bot Admin can add this rarity.", show_alert=True)
 
         card_info = None
         async with db_pool.acquire() as conn:
@@ -7113,7 +7239,7 @@ DOT_COMMANDS = {
     "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "kbox": kbox_cmd, "ksell": ksell_cmd,
     "kdaily": kdaily_cmd, "edit": edit_card_rarity_cmd,
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
-    "card": card_detail_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
+    "card": card_detail_cmd, "knft": knft_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
     "kclist": kclist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
     "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd,
@@ -7191,6 +7317,7 @@ def main():
     app.add_handler(CommandHandler("kgift", kgift_cmd))
     app.add_handler(CommandHandler("rngift", rngift_cmd))
     app.add_handler(CommandHandler("card", card_detail_cmd))
+    app.add_handler(CommandHandler("knft", knft_cmd))
     app.add_handler(CommandHandler("collection", collection_cmd))
     app.add_handler(CommandHandler("ktop", ktop_cmd))
     app.add_handler(CommandHandler("dailytop", dailytop_cmd))
