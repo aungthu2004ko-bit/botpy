@@ -191,7 +191,6 @@ pending_card_buys = {}
 pending_favorite_words = {}
 pending_group_sends = {}
 active_kbox_users = set()  # Track ongoing Kbox sessions per user
-kshop_prices = {}  # Track shop card prices per user session
 active_kdic_games = {}  # (chat_id, user_id) -> private dice-game state
 kdic_cooldowns = {}  # user_id -> timestamp of the last completed/cancelled dice game
 
@@ -523,8 +522,10 @@ async def _init_db_once():
             await conn.execute("DELETE FROM user_favorite_cards WHERE card_id = ANY($1::text[])", ids)
             await conn.execute("DELETE FROM user_cards WHERE card_id = ANY($1::text[])", ids)
             await conn.execute("DELETE FROM cards WHERE card_id = ANY($1::text[])", ids)
-        # Superme cards are available until 20 successful group drops, then remain locked.
-        await conn.execute("UPDATE cards SET is_locked = (drop_catches >= 20) WHERE rarity = 'Beyond'")
+        # Only Superme (Beyond) cards lock after 30 successful drops.
+        # Every other rarity is explicitly kept unlocked.
+        await conn.execute("UPDATE cards SET is_locked = (drop_catches >= 30) WHERE rarity = 'Beyond'")
+        await conn.execute("UPDATE cards SET is_locked = FALSE WHERE rarity <> 'Beyond' OR rarity IS NULL")
 
         # Video cards belong exclusively to Kryora; Kryora must contain videos only.
         await conn.execute("UPDATE cards SET rarity = 'Kryora' WHERE LOWER(COALESCE(type, '')) = 'video'")
@@ -734,21 +735,17 @@ async def add_user_card_with_limit(conn, user_id, card_id, amount=1):
 
 
 async def check_and_auto_lock_card(conn, card_id):
-    # Superme locks after 20 successful normal drops; other rarity limits stay unchanged.
-    card_info = await conn.fetchrow("SELECT rarity, is_locked, drop_catches FROM cards WHERE card_id = $1", card_id)
-    if card_info and not card_info['is_locked']:
-        rarity = card_info['rarity']
-        if rarity == 'Beyond':
-            if int(card_info.get('drop_catches') or 0) >= 20:
-                await conn.execute("UPDATE cards SET is_locked = TRUE WHERE card_id = $1", card_id)
-            return
-        lock_limit = 15 if rarity == 'Monster' else (20 if rarity == 'Raiden' else (30 if rarity == 'Kryora' else None))
-        if lock_limit is not None:
-            total_copies = await conn.fetchval(
-                "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1", card_id
-            )
-            if total_copies >= lock_limit:
-                await conn.execute("UPDATE cards SET is_locked = TRUE WHERE card_id = $1", card_id)
+    # Only Superme (Beyond) cards have a lock threshold: 30 successful drops.
+    card_info = await conn.fetchrow(
+        "SELECT rarity, drop_catches FROM cards WHERE card_id = $1", card_id
+    )
+    if not card_info:
+        return
+    if card_info['rarity'] == 'Beyond':
+        if int(card_info.get('drop_catches') or 0) >= 30:
+            await conn.execute("UPDATE cards SET is_locked = TRUE WHERE card_id = $1", card_id)
+    else:
+        await conn.execute("UPDATE cards SET is_locked = FALSE WHERE card_id = $1", card_id)
 
 async def get_user_restriction_status(user_id: int):
     """Return active bot-command restriction (spam/ban/mute), if any."""
@@ -799,7 +796,7 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/k", "/addadmin", "/unadmin", "/got", "/add", "/edname",
         "/cll", "/cad", "/unlock", "/lock", "/spw", "/tg", "/stoptg",
         "/del", "/check", "/reset3x", "/fixcard", "/ttcard", "/mute",
-        "/ban", "/umute", "/unban",
+        "/ban", "/nban", "/nunban", "/nmute", "/numute", "/umute", "/unban",
     }
     if command not in kachi_commands:
         return
@@ -1927,11 +1924,11 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     """INSERT INTO daily_spawn_claims (user_id, claim_date, count) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, claim_date)
                        DO UPDATE SET count = daily_spawn_claims.count + 1
-                       WHERE daily_spawn_claims.count < 25 RETURNING count""",
+                       WHERE daily_spawn_claims.count < 32 RETURNING count""",
                     user.id, claim_date
                 )
                 if not daily_claim:
-                    return await _safe_reply_text(msg, "⛔ You have reached today's 25 character catch limit. Please wait until tomorrow.")
+                    return await _safe_reply_text(msg, "⛔ You have reached today's 32 character catch limit. Please wait until tomorrow.")
                 await conn.execute(
                     """INSERT INTO user_cards (user_id, card_id, amount) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, card_id)
@@ -1939,7 +1936,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     user.id, drop['card_id']
                 )
                 await conn.execute(
-                    "UPDATE cards SET drop_catches = drop_catches + 1 WHERE card_id = $1 AND rarity = 'Beyond'",
+                    "UPDATE cards SET drop_catches = drop_catches + 1 WHERE card_id = $1",
                     drop['card_id']
                 )
                 await check_and_auto_lock_card(conn, drop['card_id'])
@@ -2219,7 +2216,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 17. /mute [id] [time] [reason] - Mute user from bot usage
 18. /ban [id] [reason] - Ban user from bot usage
 19. /umute [id] - Unmute user from bot usage
-20. /unban [id] - Unban user from bot usage"""
+20. /unban [id] - Unban user from bot usage\n21. /nban - Reply to a user message to ban that user"""
 
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML")
 
@@ -2321,6 +2318,121 @@ async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🔨 Banned User from Bot\n\n👤 User ID: <code>{target_id}</code>\n📝 Reason: {reason}",
         parse_mode="HTML"
     )
+
+@restricted_command
+async def nban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    replied = msg.reply_to_message if msg else None
+    if not replied or not replied.from_user or replied.from_user.is_bot:
+        return await _safe_reply_text(
+            msg, "❌ Ban လုပ်မည့်သူ၏ message ကို Reply လုပ်ပြီး /nban [reason] ဟု ရိုက်ပါ။"
+        )
+    target_id = replied.from_user.id
+    reason = " ".join(context.args).strip() or "No reason provided"
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (user_id, name, coins, banned, ban_reason) "
+            "VALUES ($1, $2, 1000, TRUE, $3) "
+            "ON CONFLICT (user_id) DO UPDATE SET banned = TRUE, ban_reason = EXCLUDED.ban_reason",
+            target_id, replied.from_user.full_name or "User", reason
+        )
+    await _safe_reply_text(
+        msg,
+        f"🔨 Banned User from Bot\\n\\n👤 User ID: <code>{target_id}</code>\\n📝 Reason: {html.escape(reason)}",
+        parse_mode="HTML"
+    )
+
+
+@restricted_command
+async def nunban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    replied = msg.reply_to_message if msg else None
+    if not replied or not replied.from_user or replied.from_user.is_bot:
+        return await _safe_reply_text(
+            msg, "❌ Unban လုပ်မည့်သူ၏ message ကို Reply လုပ်ပြီး /nunban ဟု ရိုက်ပါ။"
+        )
+    target = replied.from_user
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (user_id, name, coins, banned, ban_reason) "
+            "VALUES ($1, $2, 1000, FALSE, NULL) "
+            "ON CONFLICT (user_id) DO UPDATE SET banned = FALSE, ban_reason = NULL",
+            target.id, target.full_name or "User"
+        )
+    await _safe_reply_text(
+        msg, f"🔓 Unbanned User from Bot\\n\\n👤 User ID: <code>{target.id}</code>",
+        parse_mode="HTML"
+    )
+
+
+@restricted_command
+async def nmute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    replied = msg.reply_to_message if msg else None
+    if not replied or not replied.from_user or replied.from_user.is_bot:
+        return await _safe_reply_text(
+            msg, "❌ Mute လုပ်မည့်သူ၏ message ကို Reply လုပ်ပြီး /nmute [time] [reason] ဟု ရိုက်ပါ။"
+        )
+    if not context.args:
+        return await _safe_reply_text(msg, "❌ အသုံးပြုပုံ: /nmute [time] [reason]\\nဥပမာ: /nmute 1h Spam")
+    time_str = context.args[0].strip()
+    if not re.fullmatch(r"\\d+[smhd]", time_str.lower()):
+        return await _safe_reply_text(msg, "❌ အချိန်ကို 30s, 10m, 2h, 1d ပုံစံဖြင့် ထည့်ပါ။")
+    seconds = parse_time(time_str)
+    if seconds <= 0:
+        return await _safe_reply_text(msg, "❌ Mute အချိန် မမှန်ပါ။")
+    reason = " ".join(context.args[1:]).strip() or "No reason provided"
+    target = replied.from_user
+    until_timestamp = int(time.time()) + seconds
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (user_id, name, coins, muted_until, mute_reason) "
+            "VALUES ($1, $2, 1000, $3, $4) "
+            "ON CONFLICT (user_id) DO UPDATE SET muted_until = EXCLUDED.muted_until, "
+            "mute_reason = EXCLUDED.mute_reason",
+            target.id, target.full_name or "User", until_timestamp, reason
+        )
+    await _safe_reply_text(
+        msg,
+        f"🔇 Muted User from Bot\\n\\n👤 User ID: <code>{target.id}</code>\\n"
+        f"⏳ Duration: {html.escape(time_str)}\\n📝 Reason: {html.escape(reason)}",
+        parse_mode="HTML"
+    )
+
+
+@restricted_command
+async def numute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    replied = msg.reply_to_message if msg else None
+    if not replied or not replied.from_user or replied.from_user.is_bot:
+        return await _safe_reply_text(
+            msg, "❌ Unmute လုပ်မည့်သူ၏ message ကို Reply လုပ်ပြီး /numute ဟု ရိုက်ပါ။"
+        )
+    target = replied.from_user
+    async with db_pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO users (user_id, name, coins, muted_until, mute_reason) "
+            "VALUES ($1, $2, 1000, 0, NULL) "
+            "ON CONFLICT (user_id) DO UPDATE SET muted_until = 0, mute_reason = NULL",
+            target.id, target.full_name or "User"
+        )
+    await _safe_reply_text(
+        msg, f"🔊 Unmuted User from Bot\\n\\n👤 User ID: <code>{target.id}</code>",
+        parse_mode="HTML"
+    )
+
 
 @restricted_command
 async def umute_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3754,101 +3866,6 @@ async def resethmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _safe_reply_text(update.effective_message, "✅ Reset Successful! /kc တွင် ကတ်အားလုံးကို ပုံမှန်အတိုင်း ပြန်လည်ပြသမည် ဖြစ်ပါသည်။", parse_mode="HTML")
 
 @restricted_command
-async def kshop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
-    user = update.effective_user
-    chat = update.effective_chat
-    msg = update.message
-    msg_id = msg.message_id
-    await register_user_group(user, chat, context)
-
-    text = f"""Hello {user.first_name}
-You can buy Legendary / Mystical / Divine / Rare rarity cards here"""
-
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("⚜️ Divine", callback_data=f"kshop_rarity_{user.id}_Yugen", style="primary"),
-            InlineKeyboardButton("💮 Mystical", callback_data=f"kshop_rarity_{user.id}_Shinsei", style="primary")
-        ],
-        [
-            InlineKeyboardButton("🟡 Legendary", callback_data=f"kshop_rarity_{user.id}_Kiwami", style="primary"),
-            InlineKeyboardButton("🟠 Rare", callback_data=f"kshop_rarity_{user.id}_Kami", style="primary")
-        ],
-    ])
-    await _safe_reply_text(msg, text, parse_mode="HTML", reply_markup=keyboard)
-
-async def render_kshop_card(query, context, user_id, rarity, index):
-    async with db_pool.acquire() as conn:
-        cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection FROM cards WHERE rarity = $1 ORDER BY card_id ASC", rarity)
-    
-    if not cards:
-        return await query.answer("❌ No cards available in this rarity!", show_alert=True)
-    
-    index = max(0, min(index, len(cards) - 1))
-    card = cards[index]
-    
-    price_key = (user_id, card['card_id'])
-    if price_key not in kshop_prices:
-        if rarity == 'Yugen':
-            kshop_prices[price_key] = random.randint(36000, 56000)
-        elif rarity == 'Shinsei':
-            kshop_prices[price_key] = random.randint(18000, 30000)
-        elif rarity == 'Kiwami':
-            kshop_prices[price_key] = random.randint(10000, 14600)
-        elif rarity == 'Kami':
-            kshop_prices[price_key] = random.randint(9000, 11400)
-        else:
-            kshop_prices[price_key] = random.randint(10000, 14600)
-    price = kshop_prices[price_key]
-
-    async with db_pool.acquire() as conn:
-        global_drop_count = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1", card['card_id'])
-
-    r_display = get_rarity_display(rarity)
-    col_name = card.get('collection') or "N/A"
-
-    caption_text = f"""🎗 Card Information ♡
-
-▰▰▱▱▰▰▱▱
-🍀 Name - {card['name']}
-    🍀  ID - <code>{card['card_id']}</code>
-🎬 Type - {card['type'].upper()}
-🌟 Rarity - {r_display}
-📚 Collection - {col_name}
-🩸 Kachi Price - {price}
-   🐠 Global Drops - {global_drop_count}
-
-▰▰▱▱▰▰▱▱▰▰ ({index + 1}/{len(cards)})"""
-
-    keyboard_rows = []
-    nav_row = []
-    if index > 0:
-        nav_row.append(InlineKeyboardButton("◀️ Back", callback_data=f"kshop_nav_{user_id}_{rarity}_{index - 1}", style="primary"))
-    if index < len(cards) - 1:
-        nav_row.append(InlineKeyboardButton("Next ▶️", callback_data=f"kshop_nav_{user_id}_{rarity}_{index + 1}", style="primary"))
-    if nav_row:
-        keyboard_rows.append(nav_row)
-
-    keyboard_rows.append([
-        InlineKeyboardButton("Buy This Card", callback_data=f"kshop_buy_{user_id}_{rarity}_{card['card_id']}_{price}", style="success")
-    ])
-    keyboard_rows.append([
-        InlineKeyboardButton("◀️ Back Menu", callback_data=f"kshop_back_{user_id}", style="primary")
-    ])
-    markup = InlineKeyboardMarkup(keyboard_rows)
-
-    media = InputMediaPhoto(media=card['file_id'], caption=caption_text, parse_mode="HTML") if card['type'] == 'photo' else InputMediaVideo(media=card['file_id'], caption=caption_text, parse_mode="HTML")
-
-    try:
-        await query.edit_message_media(media=media, reply_markup=markup)
-    except Exception:
-        try:
-            await query.edit_message_caption(caption=caption_text, parse_mode="HTML", reply_markup=markup)
-        except Exception:
-            pass
-
-@restricted_command
 async def kgift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_force_join(update, context):
         return
@@ -4730,8 +4747,10 @@ async def render_see_rarity_page(query, context, owner_id, rarity, page):
             "SELECT COUNT(*) FROM cards WHERE rarity = $1", rarity
         )
         cards = await conn.fetch(
-            """SELECT card_id, name, rarity FROM cards
-               WHERE rarity = $1 ORDER BY card_id ASC
+            """SELECT card_id, name, rarity, drop_catches AS drop_count
+               FROM cards
+               WHERE rarity = $1
+               ORDER BY card_id ASC
                LIMIT 20 OFFSET $2""",
             rarity, page * 20
         )
@@ -4739,7 +4758,7 @@ async def render_see_rarity_page(query, context, owner_id, rarity, page):
     pages = max(1, (total + 19) // 20)
     lines = [f"🎴 {get_rarity_display(rarity)}", f"Total: {total} cards", f"Page {page + 1}/{pages}", ""]
     lines.extend(
-        f"{page * 20 + i}. {c['name']} — <code>{c['card_id']}</code>"
+        f"{page * 20 + i}. {c['name']} — <code>{c['card_id']}</code> | Drops: {int(c['drop_count'] or 0)}"
         for i, c in enumerate(cards, 1)
     )
     buttons = []
@@ -6702,90 +6721,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await render_see_rarity_page(query, context, owner_id, rarity, page)
         return await query.answer()
 
-    if data.startswith("kshop_rarity_"):
-        parts = data.split("_")
-        allowed_uid = int(parts[2])
-        rarity = " ".join(parts[3:])
-
-        if user.id != allowed_uid:
-            return await query.answer("❌ This is not for you!", show_alert=True)
-
-        await render_kshop_card(query, context, user.id, rarity, 0)
-        await query.answer()
-        return
-
-    if data.startswith("kshop_nav_"):
-        parts = data.split("_")
-        allowed_uid = int(parts[2])
-        target_idx = int(parts[-1])
-        rarity = " ".join(parts[3:-1])
-
-        if user.id != allowed_uid:
-            return await query.answer("❌ This is not for you!", show_alert=True)
-
-        await render_kshop_card(query, context, user.id, rarity, target_idx)
-        await query.answer()
-        return
-
-    if data.startswith("kshop_buy_"):
-        parts = data.split("_")
-        allowed_uid = int(parts[2])
-        price = int(parts[-1])
-        card_id = parts[-2]
-        rarity = " ".join(parts[3:-2])
-
-        if user.id != allowed_uid:
-            return await query.answer("❌ This is not for you!", show_alert=True)
-
-        async with db_pool.acquire() as conn:
-            async with conn.transaction():
-                user_row = await conn.fetchrow("SELECT coins FROM users WHERE user_id = $1 FOR UPDATE", user.id)
-                coins = user_row['coins'] if user_row else 1000
-
-                if coins < price:
-                    return await query.answer(f"❌ Insufficient Kachi! You need {price} Kachi (Current: {coins}).", show_alert=True)
-
-                new_coins = coins - price
-                await conn.execute("UPDATE users SET coins = $1 WHERE user_id = $2", new_coins, user.id)
-
-                await add_user_card_with_limit(conn, user.id, card_id, 1)
-                await check_and_auto_lock_card(conn, card_id)
-
-                card_info = await conn.fetchrow("SELECT name FROM cards WHERE card_id = $1", card_id)
-                card_name = card_info['name'] if card_info else card_id
-
-        return await query.answer(f"✅ Successfully bought {card_name} for {price} Kachi!", show_alert=True)
-
-    if data.startswith("kshop_back_"):
-        allowed_uid = int(data.split("_")[2])
-        if user.id != allowed_uid:
-            return await query.answer("❌ This is not for you!", show_alert=True)
-
-        text = f"""Hello {user.first_name}
-You can buy Legendary / Mystical / Divine / Rare rarity cards here"""
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("⚜️ Divine", callback_data=f"kshop_rarity_{user.id}_Yugen", style="primary"),
-                InlineKeyboardButton("💮 Mystical", callback_data=f"kshop_rarity_{user.id}_Shinsei", style="primary")
-            ],
-            [
-                InlineKeyboardButton("🟡 Legendary", callback_data=f"kshop_rarity_{user.id}_Kiwami", style="primary"),
-                InlineKeyboardButton("🟠 Rare", callback_data=f"kshop_rarity_{user.id}_Kami", style="primary")
-            ]
-        ])
-        try:
-            await query.edit_message_caption(caption=text, parse_mode="HTML", reply_markup=keyboard)
-        except Exception:
-            try:
-                await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=keyboard)
-            except Exception:
-                pass
-        await query.answer()
-        return
-
-
-
-
     if data == "menu_help":
         help_text = """📖 Help & Guidelines
 
@@ -7189,7 +7124,7 @@ DOT_COMMANDS = {
     "lock": lock_card_cmd, "spw": spw_cmd, "tg": tg_start_cmd,
     "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
     "reset3x": reset3x_cmd, "fixcard": ttcard_cmd, "ttcard": ttcard_cmd,
-    "mute": mute_cmd, "ban": ban_cmd, "umute": umute_cmd, "unban": unban_cmd,
+    "mute": mute_cmd, "ban": ban_cmd, "nban": nban_cmd, "nunban": nunban_cmd, "nmute": nmute_cmd, "numute": numute_cmd, "umute": umute_cmd, "unban": unban_cmd,
 }
 
 async def dot_command_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -7298,6 +7233,10 @@ def main():
     # Bot-level Moderation Commands
     app.add_handler(CommandHandler("mute", mute_cmd))
     app.add_handler(CommandHandler("ban", ban_cmd))
+    app.add_handler(CommandHandler("nban", nban_cmd))
+    app.add_handler(CommandHandler("nunban", nunban_cmd))
+    app.add_handler(CommandHandler("nmute", nmute_cmd))
+    app.add_handler(CommandHandler("numute", numute_cmd))
     app.add_handler(CommandHandler("umute", umute_cmd))
     app.add_handler(CommandHandler("unban", unban_cmd))
 
