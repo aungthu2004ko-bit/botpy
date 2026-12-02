@@ -4586,17 +4586,18 @@ async def knft_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🧤 {get_mention(row['user_id'], row['name'] or 'Collector')} {int(row['amount'] or 0)}x"
         for row in owners
     ]
-    owner_lines.extend(["🧤"] * (8 - len(owner_lines)))
+    # Show up to eight actual owners; do not pad the list with empty placeholder rows.
+    owners_section = "\n".join(owner_lines) if owner_lines else "🧤 No owners yet."
     caption = (
         "🎭 ' 𝐊𝐍𝐅𝐓 ᴄʜᴀʀᴀᴄᴛᴇʀ ɪɴғᴏʀᴍᴀᴛɪᴏɴ\n\n"
-        f"{html.escape(card['collection'] or 'N/A')}\n"
+        f"<b>👒 {html.escape(card['collection'] or 'N/A')}</b>\n"
         f"         𝐈𝐃 [◈{html.escape(card_id)}◈]\n"
         " [ 💠 ✢ 💠 𝐊𝐍𝐅𝐓 ]\n\n"
         f"🔎 Gʟᴏʙᴀʟ Got  - {int(global_got or 0)}\n\n"
         "𝗠𝗼𝘀𝘁 𝗖𝗼𝗹𝗹𝗲𝗰𝘁𝗶𝗼𝗻 𝗢𝗳 𝗧𝗵𝗶𝘀 ' 𝐊𝐍𝐅𝐓\n"
         "𝗖𝗵𝗮𝗿𝗮𝗰𝘁𝗲𝗿 🥡\n"
-        + "\n".join(owner_lines)
-        + "\n\nᴏɴʟʏ ˢᵉˡˡ ɴᴏ ᵈʀᵒᴘ"
+        + owners_section
+        + "\n\n𝙽𝚘 𝚂𝚎𝚕𝚕 𝙽𝚘 𝙳𝚛𝚘𝚙"
     )
     try:
         if card["type"] == "video":
@@ -5145,10 +5146,19 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     target_card_id = context.args[0].strip()
 
     async with db_pool.acquire() as conn:
-        card = await conn.fetchrow("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE card_id = $1", target_card_id)
+        # /card is reserved for regular rarity cards; KNFT cards must use /knft.
+        card = await conn.fetchrow(
+            "SELECT card_id, name, type, file_id, rarity, collection, is_locked "
+            "FROM cards WHERE card_id = $1 AND COALESCE(rarity, '') <> 'KNFT'",
+            target_card_id,
+        )
 
         if not card:
-            return await _safe_reply_text(update.effective_message, f"❌ Card ID <code>{target_card_id}</code> not found.", parse_mode="HTML")
+            return await _safe_reply_text(
+                update.effective_message,
+                f"❌ Card ID <code>{html.escape(target_card_id)}</code> not found. Use /knft for KNFT cards.",
+                parse_mode="HTML",
+            )
 
         global_drop_count = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE card_id = $1", target_card_id)
 
