@@ -3918,6 +3918,9 @@ async def khmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [
             InlineKeyboardButton("🟣 Uncommon", callback_data=f"khset_{user.id}_Hoshi", style="primary"),
             InlineKeyboardButton("🔵 Common", callback_data=f"khset_{user.id}_Ten", style="primary")
+        ],
+        [
+            InlineKeyboardButton("💠 KNFT", callback_data=f"khset_{user.id}_KNFT", style="primary")
         ]
     ])
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML", reply_markup=keyboard)
@@ -4957,39 +4960,43 @@ async def cll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not user or not await _is_card_admin_user(user.id):
         return await _safe_reply_text(msg, "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။")
 
-    # Batch format: /cll 1009 / Moana (one entry per line).
+    # Batch format:
+    # /cll
+    # 1009 / Moana
+    # 1123 / Black Clover
     raw_text = (msg.text or "")
-    body = re.sub(r"^[/\\.]cll(?:@\\w+)?\\s*", "", raw_text, count=1, flags=re.IGNORECASE)
+    body = re.sub(r"^[/\\.]cll(?:@\w+)?\s*", "", raw_text, count=1, flags=re.IGNORECASE)
     entries = []
     for line in body.splitlines():
-        line = re.sub(r"^[/\\.]cll(?:@\\w+)?\\s*", "", line.strip(), flags=re.IGNORECASE)
+        line = re.sub(r"^[/\\.]cll(?:@\w+)?\s*", "", line.strip(), flags=re.IGNORECASE)
         line = line.strip()
         if not line:
             continue
-        match = re.fullmatch(r"(\\S+)\\s*/\\s*(.+?)\\s*", line)
+        match = re.fullmatch(r"(\S+)\s*/\s*(.+?)\s*", line)
         if not match:
             return await _safe_reply_text(
-                msg, "❌ Format မမှန်ပါ။ တစ်ကြောင်းစီ `Card ID / Collection Name` ပုံစံရေးပါ။",
-                parse_mode="Markdown"
+                msg, "❌ Format မမှန်ပါ။ တစ်ကြောင်းစီ Card ID / Collection Name ပုံစံရေးပါ။"
             )
         card_id, collection_name = match.groups()
         entries.append((card_id.strip(), collection_name.strip()))
 
-    if not entries and len(context.args) >= 3:
-        # Also accept a single command supplied as /cll ID / Collection Name.
-        raw = " ".join(context.args)
-        match = re.fullmatch(r"(\\S+)\\s*/\\s*(.+)", raw)
+    # Also accept: /cll 1009 / Moana
+    if not entries and context.args:
+        raw = " ".join(context.args).strip()
+        match = re.fullmatch(r"(\S+)\s*/\s*(.+)", raw)
         if match:
             entries.append((match.group(1).strip(), match.group(2).strip()))
 
     if not entries:
         return await _safe_reply_text(
-            msg, "အသုံးပြုပုံ:\n/cll 1009 / Moana\n/cll 1123 / Black Clover\n\nတစ်ကြောင်းစီမှာ Card ID / Collection Name ရေးပါ။"
+            msg,
+            "အသုံးပြုပုံ:\n/cll\n1009 / Moana\n1123 / Black Clover\n\nတစ်ကြောင်းစီမှာ Card ID / Collection Name ရေးပါ။"
         )
 
     ids = [card_id for card_id, _ in entries]
     if len(ids) != len(set(ids)):
         return await _safe_reply_text(msg, "❌ Card ID တစ်ခုတည်းကို ထပ်ခါထပ်ခါ မထည့်ပါနဲ့။")
+
     async with db_pool.acquire() as conn:
         async with conn.transaction():
             rows = await conn.fetch(
@@ -5040,8 +5047,8 @@ async def render_ncll_page(target, page: int = 0):
         buttons.append(nav)
     markup = InlineKeyboardMarkup(buttons) if buttons else None
     if hasattr(target, "edit_message_text"):
-        return await target.edit_message_text("\\n".join(lines), parse_mode="HTML", reply_markup=markup)
-    return await _safe_reply_text(target, "\\n".join(lines), parse_mode="HTML", reply_markup=markup)
+        return await target.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=markup)
+    return await _safe_reply_text(target, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
 
 
 @restricted_command
