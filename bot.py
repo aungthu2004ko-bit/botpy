@@ -1027,20 +1027,14 @@ async def get_weighted_random_card(conn):
     return random.choice(cards_by_rarity[selected_rarity])
 
 async def check_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Require membership in the main group; cache confirmed membership briefly."""
+    """Require current membership in the Main Group in every chat."""
     user = update.effective_user
     if not user or user.is_bot or user.id == ADMIN_ID:
         return True
 
-    now = int(time.time())
-    member_cache = context.bot_data.setdefault("_main_group_member_cache", {})
-    cached_until = member_cache.get(user.id, 0)
-    if cached_until > now:
-        return True
-
-    # Resolve the public group username once per check, then query membership
-    # by its stable numeric chat ID. This avoids username-resolution edge cases.
-    is_member = False
+    # Always check the Main Group, regardless of where the command was sent.
+    # Do not cache positive membership: if a user leaves the Main Group,
+    # their next command must be gated immediately.
     try:
         main_chat = await context.bot.get_chat("@Kachi_sGroup")
         member = await context.bot.get_chat_member(main_chat.id, user.id)
@@ -1049,12 +1043,12 @@ async def check_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             status == "restricted" and bool(getattr(member, "is_member", False))
         )
     except Exception as e:
-        print(f"Force join membership check failed for {user.id}: {type(e).__name__}: {e}")
+        # An API/permission failure is not proof that the user has left.
+        # Log it rather than falsely prompting a member to join again.
+        print(f"Force join membership check unavailable for {user.id}: {type(e).__name__}: {e}")
+        return True
 
     if is_member:
-        # Keep a positive result briefly so a joined user is not repeatedly
-        # challenged by each command. Negative results are never cached.
-        member_cache[user.id] = now + 180
         return True
 
     keyboard = InlineKeyboardMarkup([[
