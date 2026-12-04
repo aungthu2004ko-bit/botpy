@@ -160,6 +160,18 @@ async def _safe_reply_video(message, *args, **kwargs):
 # Environment Variables
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "7940553702"))
+
+# Commands reserved for the single main bot admin. Unauthorized users are
+# stopped silently before their command handler can send any reply.
+ADMIN_ONLY_COMMANDS = {
+    "/giftgp", "/addadmin", "/unadmin", "/unlock", "/lock", "/spw",
+    "/kclist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
+    "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
+    "/code", "/kac", "/fixcard", "/ttcard", "/del", "/edit",
+    "/cardlist", "/send", "/seelock", "/glist", "/stats", "/broadcast",
+    "/tg", "/stoptg", "/reset3x", "/got", "/rngift",
+}
+
 DATABASE_URL = os.getenv("DATABASE_URL")
 LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID", "@beyondpoe")
 CARD_LOG_CHANNEL_ID = "@beyondpoe"
@@ -802,6 +814,9 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     }
     if command not in kachi_commands:
         return
+    # Main-admin-only commands must be completely silent for everyone else.
+    if command in ADMIN_ONLY_COMMANDS and user.id != ADMIN_ID:
+        raise ApplicationHandlerStop
     # Force-join is a command gate only. Ordinary messages, callbacks and inline
     # queries are intentionally not blocked by group membership.
     if not await check_force_join(update, context):
@@ -1012,21 +1027,23 @@ async def get_weighted_random_card(conn):
     return random.choice(cards_by_rarity[selected_rarity])
 
 async def check_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Require membership in the main group; private /start is not required."""
+    """Require membership in the main group; cache confirmed membership briefly."""
     user = update.effective_user
     if not user or user.is_bot or user.id == ADMIN_ID:
         return True
 
-    # Cache this update's result to avoid duplicate Telegram API calls from
-    # commands that already perform their own force-join check.
-    cache = context.user_data
-    update_id = getattr(update, "update_id", None)
-    if cache.get("_force_join_update_id") == update_id:
-        return bool(cache.get("_force_join_allowed", False))
+    now = int(time.time())
+    member_cache = context.bot_data.setdefault("_main_group_member_cache", {})
+    cached_until = member_cache.get(user.id, 0)
+    if cached_until > now:
+        return True
 
+    # Resolve the public group username once per check, then query membership
+    # by its stable numeric chat ID. This avoids username-resolution edge cases.
     is_member = False
     try:
-        member = await context.bot.get_chat_member("@Kachi_sGroup", user.id)
+        main_chat = await context.bot.get_chat("@Kachi_sGroup")
+        member = await context.bot.get_chat_member(main_chat.id, user.id)
         status = getattr(member, "status", "")
         is_member = status in ("member", "administrator", "creator") or (
             status == "restricted" and bool(getattr(member, "is_member", False))
@@ -1034,9 +1051,10 @@ async def check_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except Exception as e:
         print(f"Force join membership check failed for {user.id}: {type(e).__name__}: {e}")
 
-    cache["_force_join_update_id"] = update_id
-    cache["_force_join_allowed"] = is_member
     if is_member:
+        # Keep a positive result briefly so a joined user is not repeatedly
+        # challenged by each command. Negative results are never cached.
+        member_cache[user.id] = now + 180
         return True
 
     keyboard = InlineKeyboardMarkup([[
@@ -2951,15 +2969,38 @@ async def redeem_code_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if already:
                     return await _safe_reply_text(msg, "⚠️ ဒီ Code ကို လှယ်ပြီးသားပါ။")
                 if row['used_count'] >= row['max_uses']:
-                    return await _safe_reply_text(msg, "❌ Limit ပြည့်သွားပါပြီ။")
+                    redeemed_rows = await conn.fetch(
+                        "SELECT u.user_id, COALESCE(NULLIF(u.name, ''), 'User') AS name "
+                        "FROM kachi_redeem_code_uses_v2 r "
+                        "LEFT JOIN users u ON u.user_id = r.user_id "
+                        "WHERE r.code = $1 ORDER BY r.redeemed_at ASC, r.user_id ASC",
+                        code
+                    )
+                    redeemed_list = "\n".join(
+                        f"{index}. {get_mention(item['user_id'], item['name'])}"
+                        for index, item in enumerate(redeemed_rows, 1)
+                    ) or "မရှိသေးပါ။"
+                    return await _safe_reply_text(
+                        msg,
+                        f"❌ ဒီ Redeem Code ရဲ့ Limit ပြည့်သွားပါပြီ။\n"
+                        f"Code: <code>{html.escape(code)}</code>\n"
+                        f"Redeemed: {len(redeemed_rows)}/{int(row['max_uses'])} users\n\n"
+                        f"ရရှိထားသူများ -\n{redeemed_list}",
+                        parse_mode="HTML"
+                    )
                 inserted = await conn.fetchval(
                     "INSERT INTO kachi_redeem_code_uses_v2(code,user_id,redeemed_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING user_id",
                     code, user.id, int(time.time())
                 )
                 if not inserted:
                     return await _safe_reply_text(msg, "⚠️ ဒီ Code ကို လှယ်ပြီးသားပါ။")
-                await conn.execute("UPDATE kachi_redeem_codes_v2 SET used_count=used_count+1 WHERE code=$1", code)
+                new_used_count = await conn.fetchval(
+                    "UPDATE kachi_redeem_codes_v2 SET used_count=used_count+1 WHERE code=$1 RETURNING used_count",
+                    code
+                )
                 await conn.execute("UPDATE users SET coins=COALESCE(coins,0)+$1 WHERE user_id=$2", row['amount'], user.id)
+
+        # No admin DM: show the full-limit notice and redeemer list to the next claimant.
         return await _safe_reply_text(msg, f"🎉 Code လှယ်ပြီးပါပြီ။\n💰 +{row['amount']:,} Kachi 🩸")
     except Exception as e:
         print(f"/kredeem failed: {type(e).__name__}: {e}")
@@ -4206,7 +4247,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         clean_col_name = re.sub(r"\s+\[", "[", clean_col_name)
         owned_in_collection = collection_owned_counts.get(col_name, 0)
         total_in_collection = collection_total_counts.get(col_name, 0)
-        content_blocks.append(f"🍀{html.escape(clean_col_name)} ({owned_in_collection}/{total_in_collection})\n━━━━━━━━━━━━━━━━━━")
+        content_blocks.append(f"🍀{html.escape(clean_col_name)} ({owned_in_collection}/{total_in_collection})\n--------------------------")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
@@ -7392,6 +7433,8 @@ async def dot_command_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
             return
     callback = DOT_COMMANDS.get(command.casefold())
     if callback is None:
+        return
+    if f"/{command.casefold()}" in ADMIN_ONLY_COMMANDS and update.effective_user and update.effective_user.id != ADMIN_ID:
         return
     if not await check_force_join(update, context):
         return
