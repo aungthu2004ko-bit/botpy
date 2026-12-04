@@ -522,7 +522,7 @@ async def _init_db_once():
             await conn.execute("DELETE FROM user_favorite_cards WHERE card_id = ANY($1::text[])", ids)
             await conn.execute("DELETE FROM user_cards WHERE card_id = ANY($1::text[])", ids)
             await conn.execute("DELETE FROM cards WHERE card_id = ANY($1::text[])", ids)
-        # Only Superme (Beyond) cards lock after 30 successful drops.
+        # Only Supreme (Beyond) cards lock after 30 successful drops.
         # Every other rarity is explicitly kept unlocked.
         await conn.execute("UPDATE cards SET is_locked = (drop_catches >= 30) WHERE rarity = 'Beyond'")
         await conn.execute("UPDATE cards SET is_locked = FALSE WHERE (rarity <> 'Beyond' OR rarity IS NULL) AND rarity <> 'KNFT'")
@@ -616,7 +616,7 @@ def get_rarity_emoji(r):
 def get_rarity_name(r):
     return {
         'KNFT': 'KNFT',
-        'Beyond': 'Superme',
+        'Beyond': 'Supreme',
         'Kryora': 'Cataphract',
         'Raiden': 'Crossverse',
         'Monster': 'Monster',
@@ -737,7 +737,7 @@ async def add_user_card_with_limit(conn, user_id, card_id, amount=1):
 
 
 async def check_and_auto_lock_card(conn, card_id):
-    # Only Superme (Beyond) cards have a lock threshold: 30 successful drops.
+    # Only Supreme (Beyond) cards have a lock threshold: 30 successful drops.
     card_info = await conn.fetchrow(
         "SELECT rarity, drop_catches FROM cards WHERE card_id = $1", card_id
     )
@@ -981,7 +981,7 @@ def get_mention(user_id, name):
     return f'<a href="tg://user?id={user_id}">{clean_name}</a>'
 
 async def get_weighted_random_card(conn):
-    # Regular drops include unlocked Superme (rarest) and all normal rarities.
+    # Regular drops include unlocked Supreme (rarest) and all normal rarities.
     all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'")
     if not all_cards:
         all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'")
@@ -991,7 +991,7 @@ async def get_weighted_random_card(conn):
     # Pick the rarity first, then a random card within that rarity. This keeps
     # rarity odds stable even when one rarity contains more cards than another.
     rarity_weights = {
-        'Beyond': 1,       # 🪞 Superme
+        'Beyond': 1,       # 🪞 Supreme
         'Kryora': 2,      # ✨ Cataphract
         'Raiden': 4,      # ⚡ Crossverse
         'Monster': 6,     # 🧪 Monster
@@ -1192,7 +1192,7 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_reply_text(msg, "❌ Gift ပေးရာမှာ အမှားဖြစ်နေပါတယ်။ ခဏနေမှ ထပ်စမ်းပါ။")
 
 
-# /pre Command Implementation (all configured rarities, including Monster, Crossverse and Superme)
+# /pre Command Implementation (all configured rarities, including Monster, Crossverse and Supreme)
 @restricted_command
 async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_force_join(update, context):
@@ -2502,7 +2502,7 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pass
 
     rarity_order = [
-        ("Beyond", "🪞", "SUPERME"),
+        ("Beyond", "🪞", "SUPREME"),
         ("Kryora", "✨", "CATAPHRACT"),
         ("Raiden", "⚡", "CROSSVERSE"),
         ("Monster", "🧪", "MONSTER"),
@@ -2537,6 +2537,7 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             GROUP BY c.rarity
         """, user.id)
         rarity_counts = {row['rarity'] or 'Ten': int(row['amount'] or 0) for row in rarity_rows}
+        knft_count = int(rarity_counts.get("KNFT", 0))
         total_cards = sum(rarity_counts.values())
 
         global_rank = await conn.fetchval("""
@@ -2598,6 +2599,7 @@ async def kprofile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"◉▷ Name - {name_line}",
         f"◉▷ ID - <code>{user.id}</code>",
         f"◉▷ Total Kachi Character - {total_cards}",
+        f"💠 KNFT - {knft_count}",
         "━━━━━━━━━━━━━━━━━━",
         "",
     ]
@@ -3160,7 +3162,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     reply = update.message.reply_to_message
     if not reply or (not reply.photo and not reply.video):
-        return await _safe_reply_text(update.effective_message, "❌ Reply to a photo or video with `/add [name]` or `/add beyond` (for Superme)", parse_mode="Markdown")
+        return await _safe_reply_text(update.effective_message, "❌ Reply to a photo or video with `/add [name]` or `/add beyond` (for Supreme)", parse_mode="Markdown")
 
     raw_args = update.message.text.partition(" ")[2].strip()
 
@@ -3256,9 +3258,9 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if is_beyond_add:
         if user.id != ADMIN_ID:
-            return await _safe_reply_text(update.effective_message, "❌ Only the Bot Admin can add 🪞Superme rarity cards!")
+            return await _safe_reply_text(update.effective_message, "❌ Only the Bot Admin can add 🪞Supreme rarity cards!")
         
-        card_name = f"🪞Superme"
+        card_name = f"🪞Supreme"
         rarity = "Beyond"
 
         if custom_card_id:
@@ -3294,7 +3296,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 """, card_id, card_name, c_type, file_id, rarity, selected_collection)
 
         r_display = get_rarity_display(rarity)
-        log_text = f"""New 🪞Superme card added successfully
+        log_text = f"""New 🪞Supreme card added successfully
 
 ❀ Card Name : {card_name}
      ❝  ID : {card_id}
@@ -3312,7 +3314,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
         return await _safe_reply_text(update.effective_message, 
-            f"✅ 🪞Superme rarity card added successfully (Locked by default, Admin sales only)!\n\n🆔 Card ID: <code>{card_id}</code>\n🎴 Name: {card_name}\n🌟 Rarity: {r_display}\n📚 Collection: {selected_collection}",
+            f"✅ 🪞Supreme rarity card added successfully (Locked by default, Admin sales only)!\n\n🆔 Card ID: <code>{card_id}</code>\n🎴 Name: {card_name}\n🌟 Rarity: {r_display}\n📚 Collection: {selected_collection}",
             parse_mode="HTML"
         )
 
@@ -3393,7 +3395,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if c_type == "video":
         keyboard_rows.insert(0, [InlineKeyboardButton("✨ Cataphract (Video Only)", callback_data=f"addrarity_{user.id}_Kryora", style="primary")])
     if c_type != "video":
-        keyboard_rows.insert(0, [InlineKeyboardButton("🪞 Superme", callback_data=f"addrarity_{user.id}_Beyond", style="primary")])
+        keyboard_rows.insert(0, [InlineKeyboardButton("🪞 Supreme", callback_data=f"addrarity_{user.id}_Beyond", style="primary")])
         keyboard_rows.insert(1, [InlineKeyboardButton("⚡ Crossverse", callback_data=f"addrarity_{user.id}_Raiden", style="primary")])
 
     await _safe_reply_text(update.effective_message, 
@@ -3613,7 +3615,7 @@ async def import_character_catcher_forward(update: Update, context: ContextTypes
             user.id, json.dumps(pending_cc_channel_adds[user.id], ensure_ascii=False)
         )
     rarities = [
-        [InlineKeyboardButton("🪞 Superme", callback_data=f"ccrarity_{user.id}_Beyond", style="primary")],
+        [InlineKeyboardButton("🪞 Supreme", callback_data=f"ccrarity_{user.id}_Beyond", style="primary")],
         [InlineKeyboardButton("⚡ Crossverse", callback_data=f"ccrarity_{user.id}_Raiden", style="primary")],
         [InlineKeyboardButton("⚜️ Divine", callback_data=f"ccrarity_{user.id}_Yugen", style="primary")],
         [InlineKeyboardButton("💮 Mystical", callback_data=f"ccrarity_{user.id}_Shinsei", style="primary"), InlineKeyboardButton("🟡 Legendary", callback_data=f"ccrarity_{user.id}_Kiwami", style="primary")],
@@ -3722,7 +3724,7 @@ async def cad_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not card:
                 return await _safe_reply_text(msg, "❌ ဒီ Card ID ကို မတွေ့ပါ။")
             # /cad is limited to Crossverse and lower rarities.
-            # Cataphract (Kryora), Superme (Beyond), and KNFT are excluded.
+            # Cataphract (Kryora), Supreme (Beyond), and KNFT are excluded.
             cad_allowed_rarities = {
                 "Raiden", "Monster", "Yugen", "Shinsei", "Kiwami",
                 "Kami", "Hoshi", "Ten"
@@ -3731,7 +3733,7 @@ async def cad_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return await _safe_reply_text(
                     msg,
                     "❌ /cad can only claim cards up to ⚡ Crossverse. "
-                    "Cataphract, Superme, and KNFT cards are not allowed."
+                    "Cataphract, Supreme, and KNFT cards are not allowed."
                 )
             if not await add_user_card_with_limit(conn, user.id, card_id, amount):
                 return await _safe_reply_text(msg, "❌ ဒီကဒ်ကို ထည့်လို့မရပါ။")
@@ -3898,7 +3900,7 @@ async def khmode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = "🎯 Select Rarity Mode for /kc\n\nကျေးဇူးပြု၍ စုပြလိုသော Rarity တစ်ခုကို ရွေးချယ်ပေးပါ -"
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🪞 Superme", callback_data=f"khset_{user.id}_Beyond", style="primary"),
+            InlineKeyboardButton("🪞 Supreme", callback_data=f"khset_{user.id}_Beyond", style="primary"),
             InlineKeyboardButton("🧪 Monster", callback_data=f"khset_{user.id}_Monster", style="primary")
         ],
         [
@@ -4466,7 +4468,7 @@ async def kbox_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/kbox 2 — 1,000 Kachi (Common မှ Mystical)\n"
             "/kbox 3 — 2,000 Kachi (Common မှ Divine)\n"
             "/kbox 4 — 3,500 Kachi (Common မှ Crossverse)\n"
-            "/kbox 5 — 6,500 Kachi (Common မှ Superme)\n\n"
+            "/kbox 5 — 6,500 Kachi (Common မှ Supreme)\n\n"
             "ဖွင့်လိုသော Box နံပါတ်ကို ရွေးပြီး ခေါ်ပါ။",
             parse_mode="HTML"
         )
@@ -4648,7 +4650,7 @@ async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if rarity == "KNFT":
                 return await _safe_reply_text(msg, "❌ KNFT cards are sold by the Bot Admin only.")
             if rarity == "Beyond":
-                return await _safe_reply_text(msg, "❌ Superme ကတ်ကို ရောင်းလို့မရပါ။")
+                return await _safe_reply_text(msg, "❌ Supreme ကတ်ကို ရောင်းလို့မရပါ။")
             if rarity not in price_ranges:
                 return await _safe_reply_text(msg, "❌ ဒီ Rarity ကတ်ကို ရောင်းလို့မရပါ။")
             owned = await conn.fetchrow(
@@ -4950,7 +4952,103 @@ async def edname_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def cll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    return await _start_card_edit(update, context, "collection")
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not await _is_card_admin_user(user.id):
+        return await _safe_reply_text(msg, "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။")
+
+    # Batch format: /cll 1009 / Moana (one entry per line).
+    raw_text = (msg.text or "")
+    body = re.sub(r"^[/\\.]cll(?:@\\w+)?\\s*", "", raw_text, count=1, flags=re.IGNORECASE)
+    entries = []
+    for line in body.splitlines():
+        line = re.sub(r"^[/\\.]cll(?:@\\w+)?\\s*", "", line.strip(), flags=re.IGNORECASE)
+        line = line.strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"(\\S+)\\s*/\\s*(.+?)\\s*", line)
+        if not match:
+            return await _safe_reply_text(
+                msg, "❌ Format မမှန်ပါ။ တစ်ကြောင်းစီ `Card ID / Collection Name` ပုံစံရေးပါ။",
+                parse_mode="Markdown"
+            )
+        card_id, collection_name = match.groups()
+        entries.append((card_id.strip(), collection_name.strip()))
+
+    if not entries and len(context.args) >= 3:
+        # Also accept a single command supplied as /cll ID / Collection Name.
+        raw = " ".join(context.args)
+        match = re.fullmatch(r"(\\S+)\\s*/\\s*(.+)", raw)
+        if match:
+            entries.append((match.group(1).strip(), match.group(2).strip()))
+
+    if not entries:
+        return await _safe_reply_text(
+            msg, "အသုံးပြုပုံ:\n/cll 1009 / Moana\n/cll 1123 / Black Clover\n\nတစ်ကြောင်းစီမှာ Card ID / Collection Name ရေးပါ။"
+        )
+
+    ids = [card_id for card_id, _ in entries]
+    if len(ids) != len(set(ids)):
+        return await _safe_reply_text(msg, "❌ Card ID တစ်ခုတည်းကို ထပ်ခါထပ်ခါ မထည့်ပါနဲ့။")
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                "SELECT card_id FROM cards WHERE card_id = ANY($1::text[]) FOR UPDATE", ids
+            )
+            found = {str(row["card_id"]) for row in rows}
+            missing = [card_id for card_id in ids if card_id not in found]
+            if missing:
+                return await _safe_reply_text(msg, "❌ မတွေ့တဲ့ Card ID: " + ", ".join(missing))
+            for card_id, collection_name in entries:
+                await conn.execute(
+                    "UPDATE cards SET collection = $1 WHERE card_id = $2",
+                    collection_name, card_id
+                )
+    await _safe_reply_text(msg, f"✅ Collection ထည့်ပြီးပါပြီ။\n📚 Updated Cards: {len(entries)}")
+
+
+async def render_ncll_page(target, page: int = 0):
+    per_page = 15
+    async with db_pool.acquire() as conn:
+        total = await conn.fetchval(
+            "SELECT COUNT(*) FROM cards WHERE collection IS NULL OR BTRIM(collection) = ''"
+        )
+        total = int(total or 0)
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        cards = await conn.fetch(
+            """SELECT card_id, name, rarity FROM cards
+               WHERE collection IS NULL OR BTRIM(collection) = ''
+               ORDER BY card_id ASC LIMIT $1 OFFSET $2""",
+            per_page, page * per_page
+        )
+    lines = [f"📚 Cards Without Collection ({total})", f"Page {page + 1}/{total_pages}", ""]
+    for card in cards:
+        lines.append(
+            f"🆔 <code>{html.escape(str(card['card_id']))}</code> | "
+            f"{get_rarity_emoji(card['rarity'])} {html.escape(card['name'] or 'Unknown')}"
+        )
+    if not cards:
+        lines.append("✅ Collection မထည့်ရသေးတဲ့ Card မရှိပါ။")
+    buttons = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"ncll_page_{page - 1}"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"ncll_page_{page + 1}"))
+    if nav:
+        buttons.append(nav)
+    markup = InlineKeyboardMarkup(buttons) if buttons else None
+    if hasattr(target, "edit_message_text"):
+        return await target.edit_message_text("\\n".join(lines), parse_mode="HTML", reply_markup=markup)
+    return await _safe_reply_text(target, "\\n".join(lines), parse_mode="HTML", reply_markup=markup)
+
+
+@restricted_command
+async def ncll_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _is_card_admin_user(update.effective_user.id):
+        return await _safe_reply_text(update.effective_message, "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။")
+    return await render_ncll_page(update.effective_message, 0)
 
 
 @restricted_command
@@ -6172,6 +6270,15 @@ async def kbet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if query and query.data and query.data.startswith("ncll_page_"):
+        if not await _is_card_admin_user(query.from_user.id):
+            return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
+        try:
+            page = int(query.data.rsplit("_", 1)[1])
+        except (TypeError, ValueError):
+            return await query.answer("Page မမှန်ပါ။", show_alert=True)
+        await query.answer()
+        return await render_ncll_page(query, page)
     if query and query.data and query.data.startswith("collection_page_"):
         if not await _is_card_admin_user(query.from_user.id):
             return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
@@ -6785,7 +6892,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = "🎯 Select Rarity Mode for /kc\n\nကျေးဇူးပြု၍ စုပြလိုသော Rarity တစ်ခုကို ရွေးချယ်ပေးပါ -"
         keyboard = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton("🪞 Superme", callback_data=f"khset_{user.id}_Beyond", style="primary"),
+                InlineKeyboardButton("🪞 Supreme", callback_data=f"khset_{user.id}_Beyond", style="primary"),
                 InlineKeyboardButton("🧪 Monster", callback_data=f"khset_{user.id}_Monster", style="primary")
             ],
             [
@@ -6803,7 +6910,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [
                 InlineKeyboardButton("🟣 Uncommon", callback_data=f"khset_{user.id}_Hoshi", style="primary"),
                 InlineKeyboardButton("🔵 Common", callback_data=f"khset_{user.id}_Ten", style="primary")
-            ]
+            ],
+            [InlineKeyboardButton("💠 KNFT", callback_data=f"khset_{user.id}_KNFT", style="primary")]
         ])
         try:
             await query.edit_message_text(text, parse_mode="HTML", reply_markup=keyboard)
@@ -7256,7 +7364,7 @@ DOT_COMMANDS = {
     "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
     "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
     "k": reveal_spawn_name, "addadmin": addadmin_cmd, "unadmin": unadmin_cmd, "got": got_card_cmd,
-    "add": add_card_cmd, "edname": edname_cmd, "cll": cll_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
+    "add": add_card_cmd, "edname": edname_cmd, "cll": cll_cmd, "ncll": ncll_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
     "lock": lock_card_cmd, "spw": spw_cmd, "tg": tg_start_cmd,
     "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
     "reset3x": reset3x_cmd, "fixcard": ttcard_cmd, "ttcard": ttcard_cmd,
@@ -7355,6 +7463,7 @@ def main():
     app.add_handler(CommandHandler("add", add_card_cmd))
     app.add_handler(CommandHandler("edname", edname_cmd))
     app.add_handler(CommandHandler("cll", cll_cmd))
+    app.add_handler(CommandHandler("ncll", ncll_cmd))
     app.add_handler(CommandHandler("cad", cad_cmd))
     app.add_handler(CommandHandler("unlock", unlock_card_cmd))
     app.add_handler(CommandHandler("lock", lock_card_cmd))
