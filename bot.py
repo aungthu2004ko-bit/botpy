@@ -649,9 +649,10 @@ def get_rarity_display(r):
 
 # Rarity probabilities used only by /pre and /kbox. Monster is excluded.
 PRE_KBOX_RARITY_WEIGHTS = {
-    "Ten": 30, "Hoshi": 25, "Kami": 20, "Kiwami": 12,
-    "Shinsei": 6, "Yugen": 3, "Raiden": 2, "Kryora": 1,
-    "Beyond": 0.5,
+    # PRE: Supreme and Monster are excluded. All remaining rarity weights
+    # follow the same configured scale as regular drops.
+    "Kryora": 2, "Raiden": 3, "Yugen": 8, "Shinsei": 11,
+    "Kiwami": 15, "Kami": 18, "Ten": 18, "Hoshi": 20,
 }
 USER_CARD_MAX_PER_ID = None  # No per-card ownership cap
 
@@ -700,10 +701,10 @@ KBOX_TIERS = {
     5: (6500, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden", "Beyond"], "Beyond"),
 }
 KBOX_RARITY_WEIGHTS = {
-    # Higher rarities are rarer within each box's existing rarity ceiling.
-    "Ten": 30, "Hoshi": 25, "Kami": 20, "Kiwami": 12,
-    "Shinsei": 6, "Yugen": 3, "Raiden": 2, "Beyond": 0.5,
-    "Kryora": 1,
+    # KBOX: Monster is excluded; all other rarities use the requested weights.
+    "Beyond": 1, "Kryora": 2, "Raiden": 3, "Yugen": 8,
+    "Shinsei": 11, "Kiwami": 15, "Kami": 18, "Ten": 18,
+    "Hoshi": 20,
 }
 
 async def get_kbox_tier_card(conn, user_id, allowed_rarities):
@@ -998,16 +999,16 @@ async def get_weighted_random_card(conn):
     # Pick the rarity first, then a random card within that rarity. This keeps
     # rarity odds stable even when one rarity contains more cards than another.
     rarity_weights = {
-        'Beyond': 0.5,    # 🪞 Supreme
-        'Kryora': 1,      # ✨ Cataphract
-        'Raiden': 2,      # ⚡ Crossverse
-        'Monster': 0.5,   # 🧪 Monster (normal drops only)
-        'Yugen': 3,       # Divine
-        'Shinsei': 6,     # Mystical
-        'Kiwami': 12,     # Legendary
-        'Kami': 20,       # Rare
-        'Hoshi': 25,      # Uncommon
-        'Ten': 30,        # Common
+        'Beyond': 1,      # 🪞 Supreme
+        'Kryora': 2,      # ✨ Cataphract
+        'Raiden': 3,      # ⚡ Crossverse
+        'Monster': 4,     # 🧪 Monster (normal drops only)
+        'Yugen': 8,       # Divine
+        'Shinsei': 11,    # Mystical
+        'Kiwami': 15,     # Legendary
+        'Kami': 18,       # Rare
+        'Ten': 18,        # Common
+        'Hoshi': 20,      # Uncommon
     }
     cards_by_rarity = {}
     for card in all_cards:
@@ -1352,11 +1353,11 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             u_row = await conn.fetchrow("SELECT referred_by FROM users WHERE user_id = $1 FOR UPDATE", user.id)
                             if u_row and not u_row['referred_by']:
                                 await conn.execute("UPDATE users SET referred_by = $1 WHERE user_id = $2", inviter_id, user.id)
-                                await conn.execute("UPDATE users SET referral_count = referral_count + 1, coins = coins + 200 WHERE user_id = $1", inviter_id)
+                                await conn.execute("UPDATE users SET referral_count = referral_count + 1, coins = coins + 1000 WHERE user_id = $1", inviter_id)
                                 try:
                                     asyncio.create_task(context.bot.send_message(
                                         inviter_id,
-                                        f"🎉 New Referral!\n{get_mention(user.id, user.first_name)} joined using your referral link. You received +200 Kachi 🩸",
+                                        f"🎉 New Referral!\n{get_mention(user.id, user.first_name)} joined using your referral link. You received +1000 Kachi 🩸",
                                         parse_mode="HTML"
                                     ))
                                 except Exception:
@@ -1922,7 +1923,11 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return
                 if drop['winner_id'] is not None:
                     winner = get_mention(drop['winner_id'], drop['winner_name'] or 'Winner')
-                    return await _safe_reply_text(msg, f'🏆 ကဒ်ရသူ - {winner}', parse_mode='HTML')
+                    return await _safe_reply_text(
+                        msg,
+                        f"You're too late! {winner} already picked up this card.🥀 Please try again next time💨",
+                        parse_mode='HTML'
+                    )
                 if drop['ended'] or float(drop['expires_at']) <= now:
                     return
 
@@ -3072,16 +3077,16 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines = [
             f"🌏 Daily Top 10 📆 {today.strftime('%d %b %Y')}",
             "",
-            "ᴅᴀɪʟʏ ᴛᴏᴘ ᴄᴀᴛᴄʜᴇʀs ⑅",
+            "ᴅᴀɪʟʏ ᴛᴏᴘ ᴄᴀᴛᴄʜᴇʀ ⌘",
             "",
         ]
         medals = ["🥇", "🥈", "🥉"]
         rewards = [20000, 15000, 10000, 5000, 5000, 5000, 5000, 5000, 5000, 5000]
         if rows:
             for rank, row in enumerate(rows, 1):
-                prefix = medals[rank - 1] if rank <= 3 else f"{rank}"
+                prefix = medals[rank - 1] if rank <= 3 else "✯"
                 lines.append(
-                    f"{prefix} {get_mention(row['user_id'], row['name'])} — 🎴 {row['total_catches']} Cards  🎁{rewards[rank - 1] // 1000}k"
+                    f"{prefix} {get_mention(row['user_id'], row['name'])} | {row['total_catches']} | {rewards[rank - 1] // 1000}k"
                 )
         else:
             lines.append("ဒီနေ့ ကတ်ကောက်ထားသူ မရှိသေးပါ။")
@@ -5558,7 +5563,7 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     edit_ids = [item for item in str(edit_session["card_id"]).split(",") if item]
                     if edit_session["action"] == "name":
                         old_cards = await conn.fetch(
-                            "SELECT card_id, name, rarity FROM cards WHERE card_id = ANY($1::text[])",
+                            "SELECT card_id, name, rarity, type, file_id FROM cards WHERE card_id = ANY($1::text[])",
                             edit_ids
                         )
                         await conn.execute("UPDATE cards SET name = $1 WHERE card_id = ANY($2::text[])", new_value, edit_ids)
@@ -5570,18 +5575,21 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if edit_session["action"] == "name":
                     for old_card in old_cards:
                         try:
-                            await context.bot.send_message(
-                                chat_id=CARD_LOG_CHANNEL_ID,
-                                text=(
-                                    "✏️ <b>CARD NAME UPDATED</b>\n\n"
-                                    f"🆔 ID : <code>{html.escape(str(old_card['card_id']))}</code>\n"
-                                    f"🎴 Old Name : {html.escape(old_card['name'] or 'Unknown')}\n"
-                                    f"🎴 New Name : {html.escape(new_value)}\n"
-                                    f"🌟 Rarity : {html.escape(get_rarity_display(old_card['rarity'] or 'Ten'))}\n"
-                                    f"👤 Updated By : {get_mention(user.id, user.first_name)}"
-                                ),
-                                parse_mode="HTML"
+                            log_caption = (
+                                "✏️ <b>CARD NAME UPDATED</b>\n\n"
+                                f"🆔 ID : <code>{html.escape(str(old_card['card_id']))}</code>\n"
+                                f"🎴 Old Name : {html.escape(old_card['name'] or 'Unknown')}\n"
+                                f"🎴 New Name : {html.escape(new_value)}\n"
+                                f"🌟 Rarity : {html.escape(get_rarity_display(old_card['rarity'] or 'Ten'))}\n"
+                                f"👤 Updated By : {get_mention(user.id, user.first_name)}"
                             )
+                            if old_card.get('file_id'):
+                                if str(old_card.get('type') or '').lower() == 'video':
+                                    await context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=old_card['file_id'], caption=log_caption, parse_mode="HTML")
+                                else:
+                                    await context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=old_card['file_id'], caption=log_caption, parse_mode="HTML")
+                            else:
+                                await context.bot.send_message(chat_id=CARD_LOG_CHANNEL_ID, text=log_caption, parse_mode="HTML")
                         except Exception as log_error:
                             print(f"Card name update log failed: {type(log_error).__name__}: {log_error}")
                 return await _safe_reply_text(
@@ -6360,25 +6368,28 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if rarity not in allowed:
             return await query.answer("Rarity မမှန်ပါ။", show_alert=True)
         async with db_pool.acquire() as conn:
-            card = await conn.fetchrow("SELECT name,type,rarity FROM cards WHERE card_id=$1 FOR UPDATE", card_id)
+            card = await conn.fetchrow("SELECT name,type,rarity,file_id FROM cards WHERE card_id=$1 FOR UPDATE", card_id)
             if not card:
                 return await query.answer("Card မတွေ့ပါ။", show_alert=True)
             if (str(card['type']).lower() == "video" and rarity != "Kryora") or (str(card['type']).lower() != "video" and rarity == "Kryora"):
                 return await query.answer("Cataphract က Video Card အတွက်ပဲ သတ်မှတ်ထားပါတယ်။", show_alert=True)
             await conn.execute("UPDATE cards SET rarity=$1 WHERE card_id=$2", rarity, card_id)
         try:
-            await context.bot.send_message(
-                chat_id=CARD_LOG_CHANNEL_ID,
-                text=(
-                    "🌟 <b>CARD RARITY UPDATED</b>\n\n"
-                    f"🆔 ID : <code>{html.escape(str(card_id))}</code>\n"
-                    f"🎴 Name : {html.escape(card['name'] or 'Unknown')}\n"
-                    f"🌟 Old Rarity : {html.escape(get_rarity_display(card['rarity'] or 'Ten'))}\n"
-                    f"🌟 New Rarity : {html.escape(get_rarity_display(rarity))}\n"
-                    f"👤 Updated By : {get_mention(query.from_user.id, query.from_user.first_name)}"
-                ),
-                parse_mode="HTML"
+            log_caption = (
+                "🌟 <b>CARD RARITY UPDATED</b>\n\n"
+                f"🆔 ID : <code>{html.escape(str(card_id))}</code>\n"
+                f"🎴 Name : {html.escape(card['name'] or 'Unknown')}\n"
+                f"🌟 Old Rarity : {html.escape(get_rarity_display(card['rarity'] or 'Ten'))}\n"
+                f"🌟 New Rarity : {html.escape(get_rarity_display(rarity))}\n"
+                f"👤 Updated By : {get_mention(query.from_user.id, query.from_user.first_name)}"
             )
+            if card.get('file_id'):
+                if str(card.get('type') or '').lower() == 'video':
+                    await context.bot.send_video(chat_id=CARD_LOG_CHANNEL_ID, video=card['file_id'], caption=log_caption, parse_mode="HTML")
+                else:
+                    await context.bot.send_photo(chat_id=CARD_LOG_CHANNEL_ID, photo=card['file_id'], caption=log_caption, parse_mode="HTML")
+            else:
+                await context.bot.send_message(chat_id=CARD_LOG_CHANNEL_ID, text=log_caption, parse_mode="HTML")
         except Exception as log_error:
             print(f"Card rarity update log failed: {type(log_error).__name__}: {log_error}")
         await query.answer("Rarity ပြောင်းပြီးပါပြီ။")
@@ -6695,7 +6706,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if drop["winner_id"] is not None:
                 winner = get_mention(drop["winner_id"], drop["winner_name"] or "Winner")
                 return await query.answer(
-                    f"Too Late 😭 {drop['winner_name'] or 'Winner'} got it first. Try next time.",
+                    f"You're too late! {drop['winner_name'] or 'Winner'} already picked up this card.🥀 Please try again next time💨",
                     show_alert=True
                 )
             if drop["ended"] or time.time() >= drop["expires_at"]:
@@ -7431,6 +7442,13 @@ async def group_added_log_handler(update: Update, context: ContextTypes.DEFAULT_
         members = await context.bot.get_chat_member_count(chat.id)
     except Exception:
         members = "N/A"
+
+    if isinstance(members, int) and members < 20 and new_status != "administrator":
+        try:
+            await context.bot.leave_chat(chat.id)
+        except Exception as leave_error:
+            print(f"Could not leave small group {chat.id}: {type(leave_error).__name__}: {leave_error}")
+        return
 
     local_tz = datetime.timezone(datetime.timedelta(hours=6, minutes=30))
     added_time = datetime.datetime.now(local_tz).strftime("%Y-%m-%d %H:%M:%S")
