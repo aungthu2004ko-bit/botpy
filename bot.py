@@ -434,6 +434,7 @@ async def _init_db_once():
                 card_name TEXT NOT NULL,
                 card_type TEXT,
                 file_id TEXT,
+                file_unique_id TEXT,
                 rarity TEXT,
                 collection TEXT,
                 expires_at DOUBLE PRECISION NOT NULL,
@@ -517,6 +518,8 @@ async def _init_db_once():
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS collection TEXT;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS drop_catches INT NOT NULL DEFAULT 0;")
+            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
+            await conn.execute("ALTER TABLE active_card_drops ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
         except Exception:
             pass
 
@@ -1635,8 +1638,11 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
     except Exception as e:
         print(f"Could not send character spawn: {e}")
         return None
+    media_unique_id = (msg.photo[-1].file_unique_id if msg.photo else msg.video.file_unique_id)
     expires_at = time.time() + 180
-    active_card_drops[msg.message_id] = {'chat_id': chat_id, 'card': card, 'winner_id': None,
+    card = dict(card)
+    card['file_unique_id'] = media_unique_id
+    active_card_drops[msg.message_id] = {'chat_id': chat_id, 'card': card, 'file_unique_id': media_unique_id, 'winner_id': None,
         'winner_name': None, 'ended': False, 'name_button_used': False, 'expires_at': expires_at}
     try:
         async with db_pool.acquire() as conn:
@@ -1645,18 +1651,22 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
                 time.time() - 86400
             )
             await conn.execute(
+                "UPDATE cards SET file_unique_id=$1 WHERE card_id=$2",
+                media_unique_id, str(card.get('card_id') or '')
+            )
+            await conn.execute(
                 """INSERT INTO active_card_drops
-                   (chat_id, message_id, card_id, card_name, card_type, file_id,
+                   (chat_id, message_id, card_id, card_name, card_type, file_id, file_unique_id,
                     rarity, collection, expires_at, winner_id, winner_name, ended)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, NULL, FALSE)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, FALSE)
                    ON CONFLICT (chat_id, message_id) DO UPDATE SET
                      card_id = EXCLUDED.card_id, card_name = EXCLUDED.card_name,
                      card_type = EXCLUDED.card_type, file_id = EXCLUDED.file_id,
-                     rarity = EXCLUDED.rarity, collection = EXCLUDED.collection,
+                     file_unique_id = EXCLUDED.file_unique_id, rarity = EXCLUDED.rarity, collection = EXCLUDED.collection,
                      expires_at = EXCLUDED.expires_at, winner_id = NULL,
                      winner_name = NULL, ended = FALSE""",
                 chat_id, msg.message_id, str(card.get('card_id') or ''),
-                str(card.get('name') or ''), card.get('type'), card.get('file_id'),
+                str(card.get('name') or ''), card.get('type'), card.get('file_id'), media_unique_id,
                 card.get('rarity'), card.get('collection'), expires_at
             )
     except Exception as e:
@@ -2964,35 +2974,8 @@ def myanmar_today():
 
 
 async def settle_daily_top(claim_date):
-    """Pay the daily top 10 once for a completed Myanmar calendar day."""
-    rewards = [20000, 15000, 10000, 5000, 5000, 5000, 5000, 5000, 5000, 5000]
-    async with db_pool.acquire() as conn:
-        async with conn.transaction():
-            claimed = await conn.fetchval(
-                "INSERT INTO daily_spawn_settlements(claim_date, settled_at) VALUES($1,$2) "
-                "ON CONFLICT(claim_date) DO NOTHING RETURNING claim_date",
-                claim_date, int(time.time())
-            )
-            if not claimed:
-                return False
-            leaders = await conn.fetch(
-                """SELECT d.user_id, COALESCE(u.name, 'Catcher') AS name,
-                          SUM(d.count)::BIGINT AS total_catches
-                   FROM daily_spawn_claims d JOIN users u ON u.user_id=d.user_id
-                   WHERE d.claim_date=$1 AND d.count>0
-                   GROUP BY d.user_id,u.name
-                   ORDER BY total_catches DESC,d.user_id ASC LIMIT 10""",
-                claim_date
-            )
-            for rank, row in enumerate(leaders, 1):
-                reward = rewards[rank - 1]
-                await conn.execute(
-                    "INSERT INTO daily_spawn_rewards(claim_date,user_id,rank,reward) VALUES($1,$2,$3,$4) "
-                    "ON CONFLICT(claim_date,user_id) DO NOTHING",
-                    claim_date, row['user_id'], rank, reward
-                )
-                await conn.execute("UPDATE users SET coins=COALESCE(coins,0)+$1 WHERE user_id=$2", reward, row['user_id'])
-    return True
+    """Daily Top is a leaderboard only; no prize settlement is performed."""
+    return False
 
 
 async def daily_top_settlement_worker(app):
@@ -3042,12 +3025,11 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "",
         ]
         medals = ["🥇", "🥈", "🥉"]
-        rewards = [20000, 15000, 10000, 5000, 5000, 5000, 5000, 5000, 5000, 5000]
         if rows:
             for rank, row in enumerate(rows, 1):
                 prefix = medals[rank - 1] if rank <= 3 else "✯"
                 lines.append(
-                    f"{prefix} {get_mention(row['user_id'], row['name'])} | {row['total_catches']} | {rewards[rank - 1] // 1000}k"
+                    f"{prefix} {get_mention(row['user_id'], row['name'])} | {row['total_catches']}"
                 )
         else:
             lines.append("ဒီနေ့ ကတ်ကောက်ထားသူ မရှိသေးပါ။")
@@ -3403,7 +3385,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def reveal_forwarded_spawn_in_dm(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Forwarding an active Kachi spawn to the bot DM reveals its /mm name."""
+    """Reveal the name when a currently active Kachi spawn is forwarded to bot DM."""
     msg = update.effective_message
     user = update.effective_user
     if not msg or not user or msg.chat.type != "private":
@@ -3415,28 +3397,38 @@ async def reveal_forwarded_spawn_in_dm(update: Update, context: ContextTypes.DEF
     )
     if not is_forwarded or not (msg.photo or msg.video):
         return
-    media_file_id = msg.photo[-1].file_id if msg.photo else msg.video.file_id
-    matched = None
-    # Prefer an unexpired in-memory spawn, which uniquely identifies the exact
-    # live drop even when the same image is used by multiple cards.
+    media = msg.photo[-1] if msg.photo else msg.video
+    media_file_id = media.file_id
+    media_unique_id = getattr(media, "file_unique_id", None)
+    card_data = None
+
+    # The unique ID is stable across forwarding, unlike file_id which can vary.
     for drop in active_card_drops.values():
         card = drop.get("card") or {}
-        if (card.get("file_id") == media_file_id and not drop.get("ended")
-                and time.time() < float(drop.get("expires_at") or 0)):
-            if matched is None or float(drop.get("expires_at") or 0) > float(matched.get("expires_at") or 0):
-                matched = drop
-    card_data = matched.get("card") if matched else None
-    if not card_data:
-        # Fallback for a bot restart: only reveal when this media maps to one
-        # unambiguous card record in the database.
+        same_media = (media_unique_id and (
+            drop.get("file_unique_id") == media_unique_id
+            or card.get("file_unique_id") == media_unique_id
+        )) or card.get("file_id") == media_file_id
+        if same_media and not drop.get("ended") and time.time() < float(drop.get("expires_at") or 0):
+            if card_data is None or float(drop.get("expires_at") or 0) > float(card_data.get("_expires_at") or 0):
+                card_data = dict(card)
+                card_data["_expires_at"] = drop.get("expires_at")
+
+    # The database record also survives a Railway restart while the drop is live.
+    if card_data is None:
         async with db_pool.acquire() as conn:
-            rows = await conn.fetch(
-                "SELECT card_id,name,type,file_id,rarity,collection FROM cards WHERE file_id=$1 LIMIT 2",
-                media_file_id
+            row = await conn.fetchrow(
+                """SELECT card_id,card_name AS name,card_type AS type,file_id,rarity,collection
+                   FROM active_card_drops
+                   WHERE ended=FALSE AND expires_at>$1
+                     AND (($2::TEXT IS NOT NULL AND file_unique_id=$2) OR file_id=$3)
+                   ORDER BY expires_at DESC LIMIT 1""",
+                time.time(), media_unique_id, media_file_id
             )
-        if len(rows) != 1:
-            return
-        card_data = dict(rows[0])
+        if row:
+            card_data = dict(row)
+    if not card_data:
+        return
     name = str(card_data.get("name") or "").strip()
     if not name:
         return
@@ -3446,8 +3438,6 @@ async def reveal_forwarded_spawn_in_dm(update: Update, context: ContextTypes.DEF
         InlineKeyboardButton("📋 Copy Name", copy_text=CopyTextButton(text=claim_command), style="success")
     ]])
     await _safe_reply_text(msg, f"Use This - {display_command}", parse_mode="HTML", reply_markup=keyboard)
-    # Prevent the admin-only import handlers from treating this spawn forward
-    # as a malformed Character Catcher import.
     raise ApplicationHandlerStop
 
 
@@ -3794,60 +3784,78 @@ async def cad_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def del_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg_id = update.message.message_id
-    if update.effective_user.id != ADMIN_ID:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
         return
-
     if not context.args:
-        return await _safe_reply_text(update.effective_message, "❌ Usage: `/del [card_id or card_name]`", parse_mode="Markdown")
+        return await _safe_reply_text(msg, "❌ Usage: /del id id id", parse_mode="HTML")
 
-    target_query = " ".join(context.args).strip()
-
+    deleted = []
+    missing = []
     async with db_pool.acquire() as conn:
         async with conn.transaction():
-            card = await conn.fetchrow("SELECT card_id, name FROM cards WHERE card_id = $1 OR name = $2", target_query, target_query)
-            if not card:
-                card = await conn.fetchrow("SELECT card_id, name FROM cards WHERE card_id = $1 OR name ILIKE $1", target_query)
+            for card_id in dict.fromkeys(arg.strip() for arg in context.args if arg.strip()):
+                card = await conn.fetchrow(
+                    "SELECT card_id,name FROM cards WHERE card_id=$1", card_id
+                )
+                if not card:
+                    missing.append(card_id)
+                    continue
+                cid = str(card['card_id'])
+                await conn.execute("DELETE FROM user_cards WHERE card_id=$1", cid)
+                await conn.execute("DELETE FROM user_favorite_cards WHERE card_id=$1", cid)
+                await conn.execute("DELETE FROM user_favorite_words WHERE card_id=$1", cid)
+                await conn.execute("UPDATE users SET selected_card_id=NULL WHERE selected_card_id=$1", cid)
+                await conn.execute("DELETE FROM gift_claims WHERE card_id=$1", cid)
+                await conn.execute("DELETE FROM active_card_drops WHERE card_id=$1", cid)
+                await conn.execute("DELETE FROM cards WHERE card_id=$1", cid)
+                deleted.append((cid, card['name'] or 'Unknown'))
 
-            if not card:
-                return await _safe_reply_text(update.effective_message, f"❌ Card (ID or Name) <code>{target_query}</code> not found.", parse_mode="HTML")
-
-            target_card_id = card['card_id']
-            card_name = card['name']
-
-            await conn.execute("DELETE FROM user_cards WHERE card_id = $1", target_card_id)
-            await conn.execute("DELETE FROM cards WHERE card_id = $1", target_card_id)
-            await conn.execute("UPDATE users SET selected_card_id = NULL WHERE selected_card_id = $1", target_card_id)
-
-    await _safe_reply_text(update.effective_message, f"✅ Card ID <code>{target_card_id}</code> ({card_name}) deleted successfully.", parse_mode="HTML")
+    for drop_id, drop in list(active_card_drops.items()):
+        if str((drop.get('card') or {}).get('card_id') or '') in {cid for cid, _ in deleted}:
+            active_card_drops.pop(drop_id, None)
+    lines = [f"✅ ဖျက်ပြီးသောကဒ် — {len(deleted)} ကဒ်"]
+    lines.extend(f"• <code>{html.escape(cid)}</code> — {html.escape(name)}" for cid, name in deleted)
+    if missing:
+        lines.extend(["", "❌ မတွေ့သော ID — " + ", ".join(html.escape(x) for x in missing)])
+    return await _safe_reply_text(msg, "\n".join(lines), parse_mode="HTML")
 
 @restricted_command
 async def edit_card_rarity_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await _is_card_admin_user(update.effective_user.id):
         return await _safe_reply_text(update.effective_message, "❌ ဒီ Command ကို Bot Admin နဲ့ Card Admin တွေပဲ အသုံးပြုနိုင်ပါတယ်။")
     if not context.args:
-        return await _safe_reply_text(update.effective_message, "အသုံးပြုပုံ — /edit [Card ID]")
-    card_id = context.args[0].strip()
-    async with db_pool.acquire() as conn:
-        card = await conn.fetchrow("SELECT card_id,name,type,rarity FROM cards WHERE card_id=$1", card_id)
-    if not card:
-        return await _safe_reply_text(update.effective_message, f"❌ Card ID {html.escape(card_id)} မတွေ့ပါ။")
+        return await _safe_reply_text(update.effective_message, "အသုံးပြုပုံ — /edit id id id")
+    card_ids = list(dict.fromkeys(arg.strip() for arg in context.args if arg.strip()))
     rarities = [
         ("Beyond", "🪞"), ("Kryora", "✨"), ("Raiden", "⚡"), ("Monster", "🧪"),
         ("Yugen", "⚜️"), ("Shinsei", "💮"),
         ("Kiwami", "🟡"), ("Kami", "🟠"), ("Hoshi", "🟣"), ("Ten", "🔵")
     ]
-    buttons = []
-    row = []
-    for rarity, emoji in rarities:
-        row.append(InlineKeyboardButton(get_rarity_display(rarity), callback_data=f"editrarity_{card_id}_{rarity}", style="primary"))
-        if len(row) == 2:
-            buttons.append(row); row=[]
-    if row: buttons.append(row)
-    buttons.append([InlineKeyboardButton("❌ Cancel", callback_data=f"editraritycancel_{card_id}", style="danger")])
-    return await _safe_reply_text(update.effective_message,
-        f"🃏 Card: {html.escape(card['name'] or 'Unknown')}\nID: <code>{html.escape(card_id)}</code>\nCurrent Rarity: {html.escape(get_rarity_display(card['rarity'] or 'Ten'))}\n\nပြောင်းလိုသော Rarity ကို ရွေးပါ။",
-        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+    results = []
+    async with db_pool.acquire() as conn:
+        for card_id in card_ids:
+            card = await conn.fetchrow("SELECT card_id,name,type,rarity FROM cards WHERE card_id=$1", card_id)
+            if not card:
+                results.append((card_id, None))
+                continue
+            buttons = []
+            row = []
+            for rarity, emoji in rarities:
+                row.append(InlineKeyboardButton(get_rarity_display(rarity), callback_data=f"editrarity_{card_id}_{rarity}", style="primary"))
+                if len(row) == 2:
+                    buttons.append(row); row=[]
+            if row: buttons.append(row)
+            buttons.append([InlineKeyboardButton("❌ Cancel", callback_data=f"editraritycancel_{card_id}", style="danger")])
+            sent = await _safe_reply_text(update.effective_message,
+                f"🃏 Card: {html.escape(card['name'] or 'Unknown')}\nID: <code>{html.escape(card_id)}</code>\nCurrent Rarity: {html.escape(get_rarity_display(card['rarity'] or 'Ten'))}\n\nပြောင်းလိုသော Rarity ကို ရွေးပါ။",
+                parse_mode="HTML", reply_markup=InlineKeyboardMarkup(buttons))
+            results.append((card_id, sent))
+    missing = [cid for cid, result in results if result is None]
+    if missing:
+        await _safe_reply_text(update.effective_message, "❌ မတွေ့သော Card ID — " + ", ".join(html.escape(x) for x in missing), parse_mode="HTML")
+    return
 
 
 
@@ -4194,7 +4202,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         full_text = f"{text_header}\n\n🍀Collection\n<i>No cards found.</i>"
         keyboard = InlineKeyboardMarkup([
             [
-                InlineKeyboardButton(f"Harem❄ ({total_owned_sum})", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
+                InlineKeyboardButton(f"Harem❄ ({all_owned_total})", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
             ]
         ])
         if isinstance(update_or_query, Update):
@@ -4271,7 +4279,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
             keyboard_rows.append(nav_row)
 
     keyboard_rows.append([
-        InlineKeyboardButton(f"Harem❄ ({total_owned_sum})", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
+        InlineKeyboardButton(f"Harem❄ ({all_owned_total})", switch_inline_query_current_chat=f"harem.{target_id}", style="success")
     ])
     markup = InlineKeyboardMarkup(keyboard_rows)
 
@@ -5132,35 +5140,86 @@ async def render_cardlist_page(update_or_query, context: ContextTypes.DEFAULT_TY
         except Exception:
             pass
 
-async def render_collection_page(target, page=0):
+async def _get_collection_names():
     async with db_pool.acquire() as conn:
-        rows = await conn.fetch("""
-            SELECT DISTINCT TRIM(collection) AS collection
-            FROM cards
-            WHERE collection IS NOT NULL AND TRIM(collection) <> ''
-            ORDER BY TRIM(collection) ASC
-        """)
+        rows = await conn.fetch("""SELECT DISTINCT TRIM(collection) AS collection
+            FROM cards WHERE collection IS NOT NULL AND TRIM(collection)<>''
+            ORDER BY TRIM(collection) ASC""")
+    return [row['collection'] for row in rows]
+
+
+async def render_collection_page(target, page=0):
+    names = await _get_collection_names()
     page_size = 10
-    total = len(rows)
+    total = len(names)
     pages = max(1, (total + page_size - 1) // page_size)
     page = max(0, min(int(page), pages - 1))
-    chunk = rows[page * page_size:(page + 1) * page_size]
-    lines = ["🧊 COLLECTION LIST", "━━━━━━━━━━━━━━━━━━", ""]
-    if chunk:
-        for index, row in enumerate(chunk, start=page * page_size + 1):
-            lines.append(f"{index}. {html.escape(row['collection'])}")
-    else:
-        lines.append("Collection မရှိသေးပါ။")
-    lines.extend(["", f"Page {page + 1}/{pages}", f"Total: {total} Collections"])
+    chunk = names[page * page_size:(page + 1) * page_size]
+    lines = ["🧊 COLLECTION LIST", "", f"Page {page + 1}/{pages} · Total {total} Collections"]
+    rows = []
+    button_row = []
+    for index, name in enumerate(chunk, start=page * page_size):
+        button_row.append(InlineKeyboardButton(name[:32], callback_data=f"colview_{index}_{page}", style="primary"))
+        if len(button_row) == 2:
+            rows.append(button_row)
+            button_row = []
+    if button_row:
+        rows.append(button_row)
     nav = []
     if page > 0:
         nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"collection_page_{page - 1}"))
     if page + 1 < pages:
         nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"collection_page_{page + 1}"))
-    markup = InlineKeyboardMarkup([nav]) if nav else None
+    if nav:
+        rows.append(nav)
+    markup = InlineKeyboardMarkup(rows) if rows else None
+    text = "\n".join(lines) if names else "🧊 COLLECTION LIST\n\nCollection မရှိသေးပါ။"
     if isinstance(target, Update):
-        return await _safe_reply_text(target.effective_message, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
-    return await target.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=markup)
+        return await _safe_reply_text(target.effective_message, text, parse_mode="HTML", reply_markup=markup)
+    return await target.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def render_collection_cards_page(target, collection_index: int, page: int, menu_page: int):
+    names = await _get_collection_names()
+    if collection_index < 0 or collection_index >= len(names):
+        if hasattr(target, "answer"):
+            await target.answer("Collection မတွေ့ပါ။", show_alert=True)
+        return
+    collection_name = names[collection_index]
+    async with db_pool.acquire() as conn:
+        total = await conn.fetchval("SELECT COUNT(*) FROM cards WHERE TRIM(COALESCE(collection,''))=$1", collection_name)
+        page_size = 10
+        total_pages = max(1, (int(total or 0) + page_size - 1) // page_size)
+        page = max(0, min(int(page), total_pages - 1))
+        cards = await conn.fetch(
+            """SELECT card_id,name,rarity FROM cards
+               WHERE TRIM(COALESCE(collection,''))=$1
+               ORDER BY card_id ASC LIMIT $2 OFFSET $3""",
+            collection_name, page_size, page * page_size
+        )
+    lines = [f"🧊 <b>{html.escape(collection_name)}</b>", f"Page {page + 1}/{total_pages} · Total {int(total or 0)} Cards", ""]
+    for index, card in enumerate(cards, start=page * page_size + 1):
+        rarity = card['rarity'] or 'Ten'
+        lines.append(
+            f"{index}. <b>{html.escape(card['name'] or 'Unknown')}</b>\n"
+            f"   🆔 <code>{html.escape(str(card['card_id']))}</code>\n"
+            f"   {get_rarity_emoji(rarity)} {html.escape(get_rarity_display(rarity))}"
+        )
+    if not cards:
+        lines.append("ဒီ Collection ထဲမှာ ကဒ်မရှိပါ။")
+    rows = []
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"colcards_{collection_index}_{page - 1}_{menu_page}"))
+    if page + 1 < total_pages:
+        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"colcards_{collection_index}_{page + 1}_{menu_page}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("↩️ Collection Menu", callback_data=f"collection_page_{menu_page}")])
+    markup = InlineKeyboardMarkup(rows)
+    if hasattr(target, "edit_message_text"):
+        return await target.edit_message_text("\n".join(lines), parse_mode="HTML", reply_markup=markup)
+    return await _safe_reply_text(target, "\n".join(lines), parse_mode="HTML", reply_markup=markup)
 
 
 @restricted_command
@@ -6084,6 +6143,26 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await query.answer("Page မမှန်ပါ။", show_alert=True)
         await query.answer()
         return await render_ncll_page(query, page)
+    if query and query.data and query.data.startswith("colview_"):
+        if not await _is_card_admin_user(query.from_user.id):
+            return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
+        try:
+            _, collection_index, menu_page = query.data.split("_")
+            collection_index, menu_page = int(collection_index), int(menu_page)
+        except (TypeError, ValueError):
+            return await query.answer("Collection မမှန်ပါ။", show_alert=True)
+        await query.answer()
+        return await render_collection_cards_page(query, collection_index, 0, menu_page)
+    if query and query.data and query.data.startswith("colcards_"):
+        if not await _is_card_admin_user(query.from_user.id):
+            return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
+        try:
+            _, collection_index, page, menu_page = query.data.split("_")
+            collection_index, page, menu_page = int(collection_index), int(page), int(menu_page)
+        except (TypeError, ValueError):
+            return await query.answer("Page မမှန်ပါ။", show_alert=True)
+        await query.answer()
+        return await render_collection_cards_page(query, collection_index, page, menu_page)
     if query and query.data and query.data.startswith("collection_page_"):
         if not await _is_card_admin_user(query.from_user.id):
             return await query.answer("ဒီစာမျက်နှာကို Bot Admin နဲ့ Card Admin တွေပဲ ကြည့်နိုင်ပါတယ်။", show_alert=True)
@@ -7182,7 +7261,6 @@ async def group_added_log_handler(update: Update, context: ContextTypes.DEFAULT_
 async def post_init(app: Application):
     # Initialize the database. Card ownership has no per-card 3x limit.
     await init_db()
-    app.create_task(daily_top_settlement_worker(app))
     app.create_task(auction_recovery_worker(app.bot))
 
 
