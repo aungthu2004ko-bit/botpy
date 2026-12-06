@@ -170,7 +170,7 @@ ADMIN_ONLY_COMMANDS = {
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
     "/code", "/kac", "/fixcard", "/ttcard", "/del", "/edit",
     "/cardlist", "/send", "/seelock", "/glist", "/stats", "/broadcast",
-    "/tg", "/stoptg", "/reset3x", "/got", "/rngift",
+    "/tg", "/stoptg", "/reset3x", "/got", "/rngift", "/spwg", "/bid",
 }
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -2210,28 +2210,55 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text = """⚡ Admin Commands
 
-👑 List:
-1. /kclist - View Kachi users list with pagination
+👑 Main Admin Commands:
+1. /kclist - View Kachi users
 2. /k [user_id] [amount] - Add/remove Kachi
-3. /kcreset [amount] - Reset all users' Kachi balance to specified amount
+3. /kcreset [amount] - Reset all Kachi balances
 4. /addadmin [user_id] - Add Card Admin
 5. /unadmin [user_id] - Remove Card Admin
-6. /got [card_id] - Get card directly to your inventory (Admin only)
-7. /add - Add new card (reply to media)
-8. /unlock [card_id/all] - Unlock Divine, locked card, or all cards
-9. /lock [card_id/all] - Lock card or all cards
-10. /spw [card_id] - Spawn random card or specific card
-11. /del [card_id_or_name] - Delete card by ID or Name
-12. /cardlist - View all cards
-13. /seelock - View Divine cards lock status and drops (Admin only)
-14. /glist - View groups list
-15. /stats - View stats
-15. /broadcast - Broadcast message
-16. /check [user_id] - Check user profile info
-17. /mute [id] [time] [reason] - Mute user from bot usage
-18. /ban [id] [reason] - Ban user from bot usage
-19. /umute [id] - Unmute user from bot usage
-20. /unban [id] - Unban user from bot usage\n21. /nban - Reply to a user message to ban that user"""
+6. /got [card_id] - Get a card
+7. /add - Add card (reply to media)
+8. /unlock [card_id/all] - Unlock card
+9. /lock [card_id/all] - Lock card
+10. /spw [card_id] - Spawn card in current group
+11. /spwg [Group ID/Public Link] [Card ID] - Spawn selected card in a group
+12. /bid [Card ID] [Starting Price] [Stop Time] - Start auction in @beyondpoe
+13. /get [Amount] - Place auction bid
+14. /giftcode [Card ID] [User Limit] - Create card gift code
+15. /giftcode [CODE] - Claim card gift code
+16. /giftgp [Group Link] - Create group gift
+17. /rngift - Random group gift tool
+18. /del [Card ID/Name] - Delete card
+19. /cardlist - View all cards
+20. /seelock - View card lock status
+21. /glist - View groups
+22. /stats - View bot statistics
+23. /broadcast - Broadcast message
+24. /check [user_id] - Check user profile
+25. /send - Send message to groups
+26. /kac [user_id] [amount] - Manage Kachi
+27. /code [Amount] [Code] [User Limit] - Create Kachi redeem code
+28. /edname [Card ID] - Edit card name
+29. /cll [Card ID ...] - Remove card collection
+30. /ncll - Browse collections
+31. /cad [Card ID] [1x/2x] - Add card copies
+32. /see - Browse cards by rarity
+33. /collection - View collections
+34. /mute [ID] [Time] [Reason] - Mute user
+35. /umute [ID] - Unmute user
+36. /ban [ID] [Reason] - Ban user
+37. /unban [ID] - Unban user
+38. /nban - Ban by replying to a message
+39. /nunban [ID] - Remove name-based ban
+40. /nmute [ID] [Time] - Name-based mute
+41. /numute [ID] - Remove name-based mute
+42. /tg - Start Tiger Dragon game
+43. /stoptg - Stop Tiger Dragon game
+44. /reset3x - Reset card add limit
+45. /fixcard [Card ID] - Repair card data
+46. /ttcard [Card ID] - Card data repair alias
+
+Card Admin tools may also include /edname, /cll, /ncll, /cad, /see and /collection."""
 
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML")
 
@@ -3859,10 +3886,10 @@ async def kfav_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not card or not owned:
         return await _safe_reply_text(msg, "❌ ဒီကဒ်ကို မပိုင်ဆိုင်ထားပါ။")
     caption = (
-        f"Character name - {html.escape(card['name'] or 'Unknown')}\n"
+        f"Character name - <b>{html.escape(card['name'] or 'Unknown')}</b>\n"
         f"ID - <code>{html.escape(card['card_id'])}</code>\n"
-        f"Rarity - {html.escape(get_rarity_display(card['rarity'] or 'Ten'))}\n"
-        f"Collection - {html.escape(card['collection'] or 'N/A')}\n\n"
+        f"Rarity - <b>{html.escape(get_rarity_display(card['rarity'] or 'Ten'))}</b>\n"
+        f"Collection - <b>{html.escape(card['collection'] or 'N/A')}</b>\n\n"
         f"Owner - {get_mention(user.id, user.first_name)}\n"
         f"Owned - {owned}x"
     )
@@ -4238,11 +4265,11 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         clean_col_name = re.sub(r"\s+\[", "[", clean_col_name)
         owned_in_collection = collection_owned_counts.get(col_name, 0)
         total_in_collection = collection_total_counts.get(col_name, 0)
-        content_blocks.append(f"🍀{html.escape(clean_col_name)} ({owned_in_collection}/{total_in_collection})\n--------------------------")
+        content_blocks.append(f"🍀<b>{html.escape(clean_col_name)}</b> ({owned_in_collection}/{total_in_collection})")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
-            row_text = f"{html.escape(str(c['card_id']))}|{r_emoji}|{html.escape(c['name'] or '')}{count_str}"
+            row_text = f"{html.escape(str(c['card_id']))}|{r_emoji} <b>{html.escape(get_rarity_name(c.get('rarity')))}</b>|<b>{html.escape(c['name'] or '')}</b> {count_str}"
             content_blocks.append(f"<blockquote>{row_text}</blockquote>")
 
     cards_info = "\n".join(content_blocks)
@@ -4654,62 +4681,56 @@ async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
     await register_user_group(user, update.effective_chat, context)
     if not context.args:
-        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /ksell [Card ID] [အရေအတွက်]\nဥပမာ: /ksell 4549 1")
-    if len(context.args) not in (1, 2):
-        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /ksell [Card ID] [အရေအတွက်]")
-    card_id = context.args[0].strip()
-    try:
-        amount = int(context.args[1]) if len(context.args) == 2 else 1
-    except ValueError:
-        return await _safe_reply_text(msg, "❌ အရေအတွက် မှန်ကန်စွာ ထည့်ပါ။")
-    if amount < 1:
-        return await _safe_reply_text(msg, "❌ အနည်းဆုံး 1 ကတ် ရောင်းရပါမယ်။")
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /ksell [CardID] [CardID2x] ... (အများဆုံး 5 ကတ်)\nဥပမာ: /ksell 4549 4550 4551x2")
+
+    # Accept up to five physical cards, including compact ID2x notation.
+    requested = {}
+    total_requested = 0
+    for token in context.args:
+        match = re.fullmatch(r"(.+?)(?:([1-5])x)?", token.strip(), re.IGNORECASE)
+        if not match:
+            return await _safe_reply_text(msg, f"❌ Card ID/အရေအတွက် မှားနေပါတယ်: {html.escape(token)}")
+        card_id = match.group(1).strip()
+        amount = int(match.group(2) or 1)
+        requested[card_id] = requested.get(card_id, 0) + amount
+        total_requested += amount
+    if total_requested > 5:
+        return await _safe_reply_text(msg, "❌ တစ်ကြိမ်မှာ အများဆုံး 5 ကတ်အထိပဲ ရောင်းနိုင်ပါတယ်။")
 
     price_ranges = {
-        "Ten": (500, 1000),          # Common
-        "Hoshi": (600, 1100),        # Uncommon
-        "Kami": (800, 1200),         # Rare
-        "Kiwami": (1000, 2000),      # Legendary
-        "Shinsei": (2800, 4800),     # Mystical
-        "Yugen": (4600, 6999),       # Divine
-        "Monster": (5000, 8000),     # Monster
-        "Raiden": (6500, 8800),      # Crossverse
-        "Kryora": (8000, 12000),     # Cataphract
+        "Ten": (500, 1000), "Hoshi": (600, 1100), "Kami": (800, 1200),
+        "Kiwami": (1000, 2000), "Shinsei": (2800, 4800), "Yugen": (4600, 6999),
+        "Monster": (5000, 8000), "Raiden": (6500, 8800), "Kryora": (8000, 12000),
     }
-    async with db_pool.acquire() as conn:
-        async with conn.transaction():
-            card = await conn.fetchrow("SELECT card_id, name, rarity FROM cards WHERE card_id = $1", card_id)
-            if not card:
-                return await _safe_reply_text(msg, "❌ Card ID မတွေ့ပါ။")
-            rarity = card["rarity"] or "Ten"
-            if rarity == "KNFT":
-                return await _safe_reply_text(msg, "❌ KNFT cards are sold by the Bot Admin only.")
-            if rarity == "Beyond":
-                return await _safe_reply_text(msg, "❌ Supreme ကတ်ကို ရောင်းလို့မရပါ။")
-            if rarity not in price_ranges:
-                return await _safe_reply_text(msg, "❌ ဒီ Rarity ကတ်ကို ရောင်းလို့မရပါ။")
-            owned = await conn.fetchrow(
-                "SELECT amount FROM user_cards WHERE user_id = $1 AND card_id = $2 FOR UPDATE",
-                user.id, card_id
-            )
-            owned_amount = owned["amount"] if owned else 0
-            if owned_amount < amount:
-                return await _safe_reply_text(msg, f"❌ ဒီကတ်ကို {owned_amount} ကတ်ပဲ ပိုင်ဆိုင်ထားပါတယ်။")
-            low, high = price_ranges[rarity]
-            payout = sum(random.randint(low, high) for _ in range(amount))
-            if owned_amount == amount:
-                await conn.execute("DELETE FROM user_cards WHERE user_id = $1 AND card_id = $2", user.id, card_id)
-            else:
-                await conn.execute("UPDATE user_cards SET amount = amount - $1 WHERE user_id = $2 AND card_id = $3", amount, user.id, card_id)
-            await conn.execute("UPDATE users SET coins = coins + $1 WHERE user_id = $2", payout, user.id)
-            balance = await conn.fetchval("SELECT coins FROM users WHERE user_id = $1", user.id)
-
-    each_min, each_max = price_ranges[rarity]
-    await _safe_reply_text(
-        msg,
-        f"✅ Card Sold Successfully!\n\n🎴 {card['name']} ({card_id})\n🌟 {get_rarity_display(rarity)}\n📦 Sold: {amount}x\n💰 Received: {payout:,} Kachi\n🎲 Each Card: {each_min:,}–{each_max:,} Kachi\n💳 Balance: {balance:,} Kachi",
-        parse_mode="HTML"
-    )
+    sold_lines = []
+    total_payout = 0
+    try:
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                for card_id, amount in requested.items():
+                    card = await conn.fetchrow("SELECT card_id,name,rarity FROM cards WHERE card_id=$1", card_id)
+                    if not card:
+                        raise ValueError(f"Card ID {card_id} မတွေ့ပါ။")
+                    rarity = card["rarity"] or "Ten"
+                    if rarity in ("KNFT", "Beyond") or rarity not in price_ranges:
+                        raise ValueError(f"{card['name']} ကတ်ကို ရောင်းလို့မရပါ။")
+                    owned = await conn.fetchrow("SELECT amount FROM user_cards WHERE user_id=$1 AND card_id=$2 FOR UPDATE", user.id, card_id)
+                    owned_amount = int(owned["amount"] if owned else 0)
+                    if owned_amount < amount:
+                        raise ValueError(f"{card['name']} ကို {owned_amount} ကတ်ပဲ ပိုင်ဆိုင်ထားပါတယ်။")
+                    low, high = price_ranges[rarity]
+                    payout = sum(random.randint(low, high) for _ in range(amount))
+                    if owned_amount == amount:
+                        await conn.execute("DELETE FROM user_cards WHERE user_id=$1 AND card_id=$2", user.id, card_id)
+                    else:
+                        await conn.execute("UPDATE user_cards SET amount=amount-$1 WHERE user_id=$2 AND card_id=$3", amount, user.id, card_id)
+                    total_payout += payout
+                    sold_lines.append(f"• <b>{html.escape(card['name'])}</b> ({html.escape(card_id)}) ×{amount}: {payout:,} Kachi")
+                await conn.execute("UPDATE users SET coins=COALESCE(coins,0)+$1 WHERE user_id=$2", total_payout, user.id)
+                balance = await conn.fetchval("SELECT coins FROM users WHERE user_id=$1", user.id)
+    except ValueError as e:
+        return await _safe_reply_text(msg, f"❌ {html.escape(str(e))}", parse_mode="HTML")
+    await _safe_reply_text(msg, "✅ <b>Cards Sold Successfully!</b>\n\n" + "\n".join(sold_lines) + f"\n\n💰 Total: {total_payout:,} Kachi\n💳 Balance: {balance:,} Kachi", parse_mode="HTML")
 
 
 @restricted_command
@@ -5352,8 +5373,8 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     caption_text = f"""🦋 Here We Go Character Information !
 
 <b>🧊{html.escape(str(col_name))}</b>
-{card['card_id']} - {card['name']}
-[ {get_rarity_emoji(r)} · {r_display} ]
+<code>{html.escape(card['card_id'])}</code> - <b>{html.escape(card['name'] or 'Unknown')}</b>
+[ {get_rarity_emoji(r)} · <b>{html.escape(get_rarity_name(r))}</b> ]
 
 🌍 GLOBAL DROP - {global_drop_count}
 
@@ -7484,6 +7505,7 @@ async def post_init(app: Application):
     # Initialize the database. Card ownership has no per-card 3x limit.
     await init_db()
     app.create_task(daily_top_settlement_worker(app))
+    app.create_task(auction_recovery_worker(app.bot))
 
 
 async def application_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -7544,6 +7566,260 @@ async def dot_command_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return await callback(update, context)
     finally:
         context.args = previous_args
+
+
+
+# ---------------------------------------------------------------------------
+# Admin group spawn, card auctions, and card gift codes
+# ---------------------------------------------------------------------------
+MAIN_AUCTION_CHANNEL = "@beyondpoe"
+
+async def _ensure_economy_feature_tables():
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS card_gift_codes (
+                code TEXT PRIMARY KEY, card_id TEXT NOT NULL,
+                max_uses INT NOT NULL CHECK(max_uses > 0), used_count INT NOT NULL DEFAULT 0,
+                created_by BIGINT NOT NULL, created_at BIGINT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS card_gift_code_uses (
+                code TEXT NOT NULL REFERENCES card_gift_codes(code) ON DELETE CASCADE,
+                user_id BIGINT NOT NULL, claimed_at BIGINT NOT NULL,
+                PRIMARY KEY(code,user_id)
+            );
+            CREATE TABLE IF NOT EXISTS card_auctions (
+                auction_id BIGSERIAL PRIMARY KEY, card_id TEXT NOT NULL,
+                start_price BIGINT NOT NULL, high_bid BIGINT NOT NULL, high_user BIGINT,
+                high_name TEXT, ends_at BIGINT NOT NULL, channel_message_id BIGINT,
+                status TEXT NOT NULL DEFAULT 'active'
+            );
+        """)
+
+async def spwg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user = update.effective_message, update.effective_user
+    if not user or user.id != ADMIN_ID:
+        return
+    if len(context.args) != 2:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /spwg [Group ID သို့မဟုတ် Private Link] [Card ID]\nဥပမာ: /spwg -10019288282 111")
+    target_ref, card_id = context.args
+    target_lookup = target_ref.strip()
+    if target_lookup.lstrip('-').isdigit():
+        target_lookup = int(target_lookup)
+    else:
+        clean_link = re.sub(r"^https?://", "", target_lookup, flags=re.IGNORECASE)
+        if clean_link.startswith("t.me/"):
+            path = clean_link.split("/", 1)[1].split("?", 1)[0].strip("/")
+            if path.startswith("+") or path.startswith("joinchat/"):
+                return await _safe_reply_text(msg, "❌ Private invite link ကို Telegram Bot API ကနေ Group ID အဖြစ် ပြောင်းမရပါ။ Private Group အတွက် -100 ဖြင့်စတဲ့ Group ID ကို ပေးပါ။")
+            target_lookup = "@" + path.lstrip("@")
+        elif not target_lookup.startswith("@"):
+            target_lookup = "@" + target_lookup
+    try:
+        target_chat = await context.bot.get_chat(target_lookup)
+    except Exception:
+        return await _safe_reply_text(msg, "❌ Group ကို မရှာတွေ့ပါ။ Public Group Link သို့မဟုတ် -100 ဖြင့်စတဲ့ Group ID ကိုသုံးပါ။ Private invite link ကို Telegram Bot API ကနေ Group ID အဖြစ် တိုက်ရိုက်မပြောင်းနိုင်ပါ။ Bot ကို Group ထဲထည့်ပြီး Admin permission ပေးထားပါ။")
+    async with db_pool.acquire() as conn:
+        card = await conn.fetchrow("SELECT card_id,name,type,file_id,rarity,collection,is_locked FROM cards WHERE card_id=$1", card_id)
+        if not card:
+            return await _safe_reply_text(msg, "❌ Card ID မတွေ့ပါ။")
+        if card['is_locked'] or card['rarity'] == 'KNFT':
+            return await _safe_reply_text(msg, "❌ ဒီကတ်ကို Spawn လုပ်လို့မရပါ။")
+        await conn.execute("INSERT INTO groups(chat_id,title,msg_count,threshold) VALUES($1,$2,0,95) ON CONFLICT(chat_id) DO UPDATE SET msg_count=0,title=EXCLUDED.title", target_chat.id, target_chat.title or "Group")
+    try:
+        sent = await send_character_spawn(context, target_chat.id, card)
+    except Exception as e:
+        print(f"/spwg spawn error: {type(e).__name__}: {e}")
+        sent = None
+    if not sent:
+        return await _safe_reply_text(msg, "❌ Spawn မလုပ်နိုင်ပါ။ Bot ရဲ့ Group permission ကို စစ်ပါ။")
+    await _safe_reply_text(msg, f"✅ <b>{html.escape(card['name'])}</b> ({card_id}) ကို {html.escape(target_chat.title or str(target_chat.id))} မှာ Spawn လုပ်ပြီး Message Count ကို 0 ကနေ ပြန်စထားပါတယ်။", parse_mode="HTML")
+
+
+def _parse_auction_duration(value):
+    match = re.fullmatch(r"(\d+)(s|m|h|d)?", value.strip().lower())
+    if not match:
+        raise ValueError
+    amount = int(match.group(1)); unit = match.group(2) or "m"
+    seconds = amount * {"s":1,"m":60,"h":3600,"d":86400}[unit]
+    if seconds < 10 or seconds > 7*86400:
+        raise ValueError
+    return seconds
+
+async def _finish_card_auction(bot, auction_id):
+    try:
+        async with db_pool.acquire() as conn:
+            async with conn.transaction():
+                auction = await conn.fetchrow("SELECT * FROM card_auctions WHERE auction_id=$1 FOR UPDATE", auction_id)
+                if not auction or auction['status'] != 'active':
+                    return
+                if int(auction['ends_at']) > int(time.time()):
+                    return
+                winner_id = auction['high_user']
+                card = await conn.fetchrow("SELECT name FROM cards WHERE card_id=$1", auction['card_id'])
+                if winner_id and not card:
+                    await conn.execute("UPDATE users SET coins=COALESCE(coins,0)+$1 WHERE user_id=$2", int(auction['high_bid']), winner_id)
+                    await conn.execute("UPDATE card_auctions SET status='cancelled' WHERE auction_id=$1", auction_id)
+                    try:
+                        await bot.send_message(winner_id, "⚠️ လေလံကတ်ကို Database မှ ဖယ်ရှားထားသောကြောင့် လေလံပယ်ဖျက်ပြီး သင့် Kachi ကို ပြန်အမ်းပေးထားပါတယ်။")
+                    except Exception:
+                        pass
+                    return
+                await conn.execute("UPDATE card_auctions SET status='finished' WHERE auction_id=$1", auction_id)
+                if winner_id:
+                    await add_user_card_with_limit(conn, winner_id, auction['card_id'], 1)
+        if winner_id:
+            try:
+                await bot.send_message(winner_id, f"🎉 လေလံအောင်မြင်ပါတယ်။\n🎴 Card: <b>{html.escape(card['name'])}</b> (ID: <code>{html.escape(auction['card_id'])}</code>)\n💰 Final Bid: {int(auction['high_bid']):,} Kachi", parse_mode="HTML")
+            except Exception:
+                pass
+            result = f"🏆 လေလံပြီးဆုံးပါပြီ။\nအနိုင်ရသူ: {get_mention(winner_id, auction['high_name'] or 'User')}\nနောက်ဆုံးလေလံ: <b>{int(auction['high_bid']):,} Kachi</b>\nကတ်: <b>{html.escape(card['name'])}</b>"
+        else:
+            result = "⌛ လေလံပြီးဆုံးပါပြီ။ လေလံဆွဲသူမရှိပါ။"
+        if auction['channel_message_id']:
+            try:
+                await bot.send_message(MAIN_AUCTION_CHANNEL, result, parse_mode="HTML", reply_to_message_id=auction['channel_message_id'])
+            except Exception:
+                await bot.send_message(MAIN_AUCTION_CHANNEL, result, parse_mode="HTML")
+    except Exception as e:
+        print(f"Auction settlement {auction_id} failed: {type(e).__name__}: {e}")
+
+async def bid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user = update.effective_message, update.effective_user
+    if not user or user.id != ADMIN_ID:
+        return
+    if len(context.args) != 3:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /bid [Card ID] [Starting Price] [Stop Time]\nဥပမာ: /bid 111 5000 10m")
+    card_id = context.args[0]
+    try:
+        start_price = int(context.args[1]); duration = _parse_auction_duration(context.args[2])
+        if start_price <= 0: raise ValueError
+    except ValueError:
+        return await _safe_reply_text(msg, "❌ စတင်စျေး သို့မဟုတ် Stop Time မှားနေပါတယ်။ ဥပမာ 10m, 1h, 30s")
+    await _ensure_economy_feature_tables()
+    async with db_pool.acquire() as conn:
+        card = await conn.fetchrow("SELECT card_id,name,type,file_id,rarity,collection FROM cards WHERE card_id=$1", card_id)
+        if not card: return await _safe_reply_text(msg, "❌ Card ID မတွေ့ပါ။")
+        active = await conn.fetchval("SELECT 1 FROM card_auctions WHERE status='active' AND ends_at>$1 LIMIT 1", int(time.time()))
+        if active: return await _safe_reply_text(msg, "❌ လက်ရှိလေလံတစ်ခုရှိနေသေးပါတယ်။ အဲဒါပြီးမှ အသစ်ဖွင့်ပါ။")
+    ends_at = int(time.time()) + duration
+    caption = (f"🔨 <b>KACHI CARD AUCTION</b>\n\n🎴 <b>{html.escape(card['name'])}</b>\n🆔 <code>{html.escape(card_id)}</code>\n🌟 <b>{html.escape(get_rarity_name(card['rarity']))}</b>\n\n💰 စတင်လေလံစျေး: <b>{start_price:,} Kachi</b>\n📈 လက်ရှိအမြင့်ဆုံး: <b>{start_price:,} Kachi</b>\n👤 လေလံဆွဲသူ: မရှိသေးပါ\n⏳ ကြာချိန်: {context.args[2]}\n\nလေလံဆွဲရန်: <code>/get amount</code>")
+    try:
+        if card['type'] == 'photo':
+            posted = await context.bot.send_photo(MAIN_AUCTION_CHANNEL, card['file_id'], caption=caption, parse_mode='HTML')
+        else:
+            posted = await context.bot.send_video(MAIN_AUCTION_CHANNEL, card['file_id'], caption=caption, parse_mode='HTML')
+    except Exception as e:
+        return await _safe_reply_text(msg, f"❌ @beyondpoe မှာ Post မတင်နိုင်ပါ။ Bot ကို Channel Admin ပေးထားပါ။ ({type(e).__name__})")
+    async with db_pool.acquire() as conn:
+        auction_id = await conn.fetchval("INSERT INTO card_auctions(card_id,start_price,high_bid,ends_at,channel_message_id) VALUES($1,$2,$2,$3,$4) RETURNING auction_id", card_id, start_price, ends_at, posted.message_id)
+    await _safe_reply_text(msg, f"✅ လေလံ #{auction_id} ကို @beyondpoe မှာ စတင်ထားပါပြီ။")
+    async def finish_later():
+        await asyncio.sleep(duration)
+        await _finish_card_auction(context.bot, auction_id)
+    asyncio.create_task(finish_later())
+
+@restricted_command
+async def get_bid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user = update.effective_message, update.effective_user
+    if not user: return
+    if not await check_force_join(update, context):
+        return
+    if len(context.args) != 1:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /get [Amount]")
+    try:
+        amount = int(context.args[0])
+        if amount <= 0: raise ValueError
+    except ValueError:
+        return await _safe_reply_text(msg, "❌ Amount မှန်ကန်စွာ ထည့်ပါ။")
+    await register_user_group(user, update.effective_chat, context)
+    await _ensure_economy_feature_tables()
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            auction = await conn.fetchrow("SELECT * FROM card_auctions WHERE status='active' AND ends_at>$1 ORDER BY auction_id DESC LIMIT 1 FOR UPDATE", int(time.time()))
+            if not auction: return await _safe_reply_text(msg, "❌ လက်ရှိလေလံမရှိပါ။")
+            if amount <= int(auction['high_bid']): return await _safe_reply_text(msg, f"❌ လက်ရှိစျေး {int(auction['high_bid']):,} Kachi ထက် ပိုများရပါမယ်။")
+            wallet = await conn.fetchrow("SELECT coins,name FROM users WHERE user_id=$1 FOR UPDATE", user.id)
+            balance = int(wallet['coins'] if wallet else 0)
+            previous_id = auction['high_user']
+            previous_bid = int(auction['high_bid']) if previous_id else 0
+            available_balance = balance + (previous_bid if previous_id == user.id else 0)
+            if available_balance < amount: return await _safe_reply_text(msg, f"❌ Kachi မလုံလောက်ပါ။ လက်ကျန်: {available_balance:,}")
+            # Refund the previous leading bidder before reserving the new bid.
+            if previous_id:
+                await conn.execute("UPDATE users SET coins=COALESCE(coins,0)+$1 WHERE user_id=$2", previous_bid, previous_id)
+            await conn.execute("UPDATE users SET coins=COALESCE(coins,0)-$1 WHERE user_id=$2", amount, user.id)
+            await conn.execute("UPDATE card_auctions SET high_bid=$1,high_user=$2,high_name=$3 WHERE auction_id=$4", amount, user.id, user.full_name, auction['auction_id'])
+            ends_at = int(auction['ends_at']); auction_id = auction['auction_id']; channel_message_id = auction['channel_message_id']; card_id = auction['card_id']
+    remaining = max(0, ends_at-int(time.time())); mins, secs = divmod(remaining,60)
+    await _safe_reply_text(msg, f"✅ လေလံဆွဲမှုအောင်မြင်ပါတယ်။\n💰 လေလံစျေး: {amount:,} Kachi\n⏳ ကျန်ချိန်: {mins}m {secs}s")
+    # Update channel post with the current leader and amount.
+    try:
+        async with db_pool.acquire() as conn:
+            card = await conn.fetchrow("SELECT name,rarity FROM cards WHERE card_id=$1", card_id)
+        updated = (f"🔨 <b>KACHI CARD AUCTION</b>\n\n🎴 <b>{html.escape(card['name'])}</b>\n🆔 <code>{html.escape(card_id)}</code>\n🌟 <b>{html.escape(get_rarity_name(card['rarity']))}</b>\n\n📈 လက်ရှိအမြင့်ဆုံးလေလံ: <b>{amount:,} Kachi</b>\n👤 လက်ရှိဦးဆောင်သူ: {get_mention(user.id,user.full_name)}\n⏳ ကျန်ချိန်: {mins}m {secs}s\n\nလေလံဆွဲရန်: <code>/get amount</code>")
+        await context.bot.edit_message_caption(MAIN_AUCTION_CHANNEL, channel_message_id, caption=updated, parse_mode='HTML')
+    except Exception as e:
+        print(f"Auction post update failed: {type(e).__name__}: {e}")
+
+async def giftcode_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg, user = update.effective_message, update.effective_user
+    if not user: return
+    await _ensure_economy_feature_tables()
+    if user.id == ADMIN_ID and len(context.args) == 2:
+        card_id = context.args[0]
+        try:
+            limit = int(context.args[1])
+            if limit < 1 or limit > 100000: raise ValueError
+        except ValueError:
+            return await _safe_reply_text(msg, "❌ User Limit မှန်ကန်စွာ ထည့်ပါ။")
+        code = ''.join(random.choices(string.ascii_uppercase + string.digits, k=10))
+        async with db_pool.acquire() as conn:
+            card = await conn.fetchrow("SELECT name FROM cards WHERE card_id=$1", card_id)
+            if not card: return await _safe_reply_text(msg, "❌ Card ID မတွေ့ပါ။")
+            await conn.execute("INSERT INTO card_gift_codes(code,card_id,max_uses,created_by,created_at) VALUES($1,$2,$3,$4,$5)", code, card_id, limit, user.id, int(time.time()))
+        return await _safe_reply_text(msg, f"🎁 <b>Card Gift Code ထုတ်ပြီးပါပြီ။</b>\n🎴 {html.escape(card['name'])} (ID: <code>{html.escape(card_id)}</code>)\n👥 Limit: {limit} users\n🔑 Code: <code>{code}</code>\n\nအသုံးပြုရန်: <code>/giftcode {code}</code>", parse_mode='HTML')
+    if len(context.args) != 1:
+        return await _safe_reply_text(msg, "အသုံးပြုပုံ: /giftcode [CODE]\nAdmin: /giftcode [Card ID] [User Limit]")
+    code = context.args[0].strip().upper()
+    await register_user_group(user, update.effective_chat, context)
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow("SELECT card_id,max_uses,used_count FROM card_gift_codes WHERE code=$1 FOR UPDATE", code)
+            if not row: return await _safe_reply_text(msg, "❌ Gift Code မမှန်ပါ။")
+            if row['used_count'] >= row['max_uses']: return await _safe_reply_text(msg, "❌ ဒီ Gift Code ရဲ့ Limit ပြည့်သွားပါပြီ။")
+            card = await conn.fetchrow("SELECT name,rarity,collection FROM cards WHERE card_id=$1", row['card_id'])
+            if not card: return await _safe_reply_text(msg, "❌ ဒီ Gift Code နဲ့ဆိုင်တဲ့ Card ကို Database မှာ မတွေ့တော့ပါ။")
+            inserted = await conn.fetchval("INSERT INTO card_gift_code_uses(code,user_id,claimed_at) VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING user_id", code, user.id, int(time.time()))
+            if not inserted: return await _safe_reply_text(msg, "⚠️ ဒီ Gift Code ကို ယူပြီးသားပါ။")
+            await add_user_card_with_limit(conn, user.id, row['card_id'], 1)
+            await conn.execute("UPDATE card_gift_codes SET used_count=used_count+1 WHERE code=$1", code)
+    return await _safe_reply_text(msg, f"🎉 <b>Card Gift ရရှိပါပြီ။</b>\n🎴 <b>{html.escape(card['name'])}</b>\n🆔 <code>{html.escape(row['card_id'])}</code>\n🌟 <b>{html.escape(get_rarity_name(card['rarity']))}</b>\n📚 <b>{html.escape(card['collection'] or 'N/A')}</b>", parse_mode='HTML')
+
+# Register dot-prefixed aliases after these handlers have been defined.
+DOT_COMMANDS.update({
+    "spwg": spwg_cmd,
+    "bid": bid_cmd,
+    "get": get_bid_cmd,
+    "giftcode": giftcode_cmd,
+})
+
+async def auction_recovery_worker(bot):
+    """Settle auctions whose stop time passed, including after a bot restart."""
+    while db_pool is None:
+        await asyncio.sleep(1)
+    try:
+        await _ensure_economy_feature_tables()
+    except Exception as e:
+        print(f"Auction table initialization failed: {type(e).__name__}: {e}")
+    while True:
+        try:
+            async with db_pool.acquire() as conn:
+                expired_ids = await conn.fetch("SELECT auction_id FROM card_auctions WHERE status='active' AND ends_at <= $1", int(time.time()))
+            for row in expired_ids:
+                await _finish_card_auction(bot, int(row['auction_id']))
+        except Exception as e:
+            print(f"Auction recovery worker error: {type(e).__name__}: {e}")
+        await asyncio.sleep(5)
 
 
 def main():
@@ -7619,6 +7895,10 @@ def main():
     app.add_handler(CommandHandler("unlock", unlock_card_cmd))
     app.add_handler(CommandHandler("lock", lock_card_cmd))
     app.add_handler(CommandHandler("spw", spw_cmd))
+    app.add_handler(CommandHandler("spwg", spwg_cmd))
+    app.add_handler(CommandHandler("bid", bid_cmd))
+    app.add_handler(CommandHandler("get", get_bid_cmd))
+    app.add_handler(CommandHandler("giftcode", giftcode_cmd))
     app.add_handler(CommandHandler("tg", tg_start_cmd))
     app.add_handler(CommandHandler("stoptg", tg_stop_cmd))
     app.add_handler(CommandHandler("del", del_card_cmd))
