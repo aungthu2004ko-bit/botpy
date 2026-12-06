@@ -168,19 +168,19 @@ ADMIN_ONLY_COMMANDS = {
     "/giftgp", "/addadmin", "/unadmin", "/unlock", "/lock", "/spw",
     "/kclist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
-    "/code", "/kac", "/fixcard", "/ttcard", "/del", "/edit",
+    "/code", "/kac", "/fixcard", "/ttcard", "/del",
     "/cardlist", "/send", "/seelock", "/glist", "/stats", "/broadcast",
     "/tg", "/stoptg", "/reset3x", "/got", "/rngift", "/spwg", "/bid",
 }
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID", "@beyondpoe")
-CARD_LOG_CHANNEL_ID = "@beyondpoe"
-TIGER_DRAGON_CHANNEL_ID = "@beyondpoe"
+LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID", "@kachilogs")
+CARD_LOG_CHANNEL_ID = "@kachilogs"
+TIGER_DRAGON_CHANNEL_ID = "@kachilogs"
 CHARACTER_CATCHER_LOGS_USERNAME = "character_catcher_logs"
 CHARACTER_CATCHER_IMPORT_LOG_CHANNEL = "@brnyaraa"
 
-# Main Group Link for /kbox, /klot, /kdaily, and /pre restriction
+# Main Group Link for /klot and /pre restriction
 MAIN_GROUP_LINK = "https://t.me/Kachi_sGroup"
 
 # Global Memory Stores (Non-blocking per user/action)
@@ -203,12 +203,10 @@ pending_kachi_transfers = {}
 pending_card_buys = {}
 pending_favorite_words = {}
 pending_group_sends = {}
-active_kbox_users = set()  # Track ongoing Kbox sessions per user
 active_kdic_games = {}  # (chat_id, user_id) -> private dice-game state
 kdic_cooldowns = {}  # user_id -> timestamp of the last completed/cancelled dice game
 
-# Cooldown Stores for /kbox, and /kslot
-kbox_cooldowns = {}
+# Cooldown Stores for /kslot
 kslot_cooldowns = {}
 kslot_is_cancelled = {}
 active_kslot_sessions = {}  # Track active/pending kslot sessions per user
@@ -544,6 +542,69 @@ async def _init_db_once():
         await conn.execute("UPDATE cards SET rarity = 'Kryora' WHERE LOWER(COALESCE(type, '')) = 'video' AND rarity <> 'KNFT'")
         await conn.execute("UPDATE cards SET rarity = 'Raiden' WHERE rarity = 'Kryora' AND LOWER(COALESCE(type, '')) <> 'video' AND rarity <> 'KNFT'")
 
+        # One-time transition for Supreme, Cataphract, Crossverse, and Monster.
+        rarity_transition = await conn.fetchval(
+            "SELECT value FROM settings WHERE key = 'high_rarity_reset_v1'"
+        )
+        if rarity_transition != 'done':
+            async with conn.transaction():
+                # Identify compensation recipients BEFORE removing high-rarity cards.
+                # Only users who actually lose at least one target card AND had
+                # more than 50 total owned cards receive the 35,000 replacement.
+                compensation_rows = await conn.fetch("""
+                    SELECT u.user_id
+                    FROM users u
+                    WHERE EXISTS (
+                        SELECT 1 FROM user_cards uc
+                        JOIN cards c ON c.card_id = uc.card_id
+                        WHERE uc.user_id = u.user_id AND uc.amount > 0
+                          AND c.rarity = ANY(ARRAY['Beyond','Kryora','Raiden','Monster']::text[])
+                    )
+                    AND (
+                        SELECT COALESCE(SUM(uc2.amount), 0)
+                        FROM user_cards uc2
+                        WHERE uc2.user_id = u.user_id AND uc2.amount > 0
+                    ) > 50
+                """)
+                compensation_ids = [int(row['user_id']) for row in compensation_rows]
+                await conn.execute("""
+                    UPDATE users
+                    SET coins = CASE WHEN user_id = ANY($1::bigint[]) THEN 35000 ELSE 0 END
+                """, compensation_ids)
+                target_ids = await conn.fetch("""
+                    SELECT card_id FROM cards
+                    WHERE rarity = ANY(ARRAY['Beyond','Kryora','Raiden','Monster']::text[])
+                """)
+                target_card_ids = [str(row['card_id']) for row in target_ids]
+                if target_card_ids:
+                    await conn.execute(
+                        "UPDATE active_card_drops SET ended = TRUE WHERE card_id = ANY($1::text[])",
+                        target_card_ids
+                    )
+                    await conn.execute(
+                        "DELETE FROM user_favorite_cards WHERE card_id = ANY($1::text[])",
+                        target_card_ids
+                    )
+                    await conn.execute(
+                        "DELETE FROM user_favorite_words WHERE card_id = ANY($1::text[])",
+                        target_card_ids
+                    )
+                    await conn.execute(
+                        "DELETE FROM user_cards WHERE card_id = ANY($1::text[])",
+                        target_card_ids
+                    )
+                await conn.execute("""
+                    UPDATE cards SET drop_catches = 0, is_locked = FALSE
+                    WHERE rarity = ANY(ARRAY['Beyond','Kryora','Raiden','Monster']::text[])
+                """)
+                await conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('high_rarity_reset_v1', 'done') "
+                    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+                )
+            print("[RARITY TRANSITION] High rarity ownership removed; qualifying users compensated; drop counters reset.")
+        else:
+            print("[RARITY TRANSITION] Already completed; skipping.")
+
         existing_cards = await conn.fetch("SELECT card_id, type FROM cards WHERE rarity IS NULL")
         for c in existing_cards:
             r = random.choices(["Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"], weights=[1, 30, 30, 30, 30], k=1)[0]
@@ -647,85 +708,42 @@ def get_rarity_display(r):
         return "🧪Monster🧪"
     return f"{get_rarity_emoji(r)} {get_rarity_name(r)}"
 
-# Rarity probabilities used only by /pre and /kbox. Monster is excluded.
-PRE_KBOX_RARITY_WEIGHTS = {
-    # PRE: Supreme and Monster are excluded. All remaining rarity weights
-    # follow the same configured scale as regular drops.
-    "Kryora": 2, "Raiden": 3, "Yugen": 8, "Shinsei": 11,
-    "Kiwami": 15, "Kami": 18, "Ten": 18, "Hoshi": 20,
+# Shared rarity probabilities for regular drops, /pre, and /gift.
+# Internal database rarity keys map to the current public rarity names.
+DROP_RARITY_WEIGHTS = {
+    "Beyond": 0.2,   # Supreme
+    "Kryora": 0.5,   # Cataphract
+    "Raiden": 2.0,   # Crossverse
+    "Monster": 2.5,
+    "Yugen": 5.0,    # Divine
+    "Shinsei": 7.0,  # Mystical
+    "Kiwami": 10.0,  # Legendary
+    "Kami": 15.0,   # Rare
+    "Hoshi": 27.8,  # Uncommon
+    "Ten": 30.0,    # Common
 }
 USER_CARD_MAX_PER_ID = None  # No per-card ownership cap
 
 
-async def get_pre_kbox_weighted_card(conn, user_id):
-    """Pick by rarity probability, then uniformly among eligible cards of that rarity."""
-    rows = await conn.fetch("""
-        SELECT c.card_id, c.name, c.type, c.file_id, c.rarity, c.collection, c.is_locked,
-               COALESCE(uc.amount, 0) AS owned_amount
-        FROM cards c
-        LEFT JOIN user_cards uc
-          ON uc.card_id = c.card_id AND uc.user_id = $1
-        WHERE c.rarity = ANY($2::text[])
-          AND c.is_locked = FALSE
-    """, user_id, list(PRE_KBOX_RARITY_WEIGHTS.keys()))
-
-    # Preserve the existing fallback behavior when every eligible card is locked.
-    if not rows:
-        rows = await conn.fetch("""
-            SELECT c.card_id, c.name, c.type, c.file_id, c.rarity, c.collection, c.is_locked,
-                   COALESCE(uc.amount, 0) AS owned_amount
-            FROM cards c
-            LEFT JOIN user_cards uc
-              ON uc.card_id = c.card_id AND uc.user_id = $1
-            WHERE c.rarity = ANY($2::text[])
-        """, user_id, list(PRE_KBOX_RARITY_WEIGHTS.keys()))
-
+async def get_weighted_random_card(conn):
+    """Pick an unlocked non-KNFT card using the shared drop probabilities."""
+    rows = await conn.fetch(
+        "SELECT card_id, name, type, file_id, rarity, collection, is_locked "
+        "FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'"
+    )
     if not rows:
         return None
 
-    available_by_rarity = {}
-    for row in rows:
-        available_by_rarity.setdefault(row["rarity"] or "Ten", []).append(row)
+    cards_by_rarity = {}
+    for card in rows:
+        cards_by_rarity.setdefault(card.get("rarity") or "Ten", []).append(card)
 
-    rarities = list(available_by_rarity.keys())
-    weights = [PRE_KBOX_RARITY_WEIGHTS.get(rarity, 1) for rarity in rarities]
-    selected_rarity = random.choices(rarities, weights=weights, k=1)[0]
-    return random.choice(available_by_rarity[selected_rarity])
-
-
-KBOX_TIERS = {
-    1: (500, ["Ten", "Hoshi", "Kami"], "Kami"),
-    2: (1000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei"], "Shinsei"),
-    3: (2000, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen"], "Yugen"),
-    4: (3500, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden"], "Raiden"),
-    5: (6500, ["Ten", "Hoshi", "Kami", "Kiwami", "Shinsei", "Yugen", "Raiden", "Beyond"], "Beyond"),
-}
-KBOX_RARITY_WEIGHTS = {
-    # KBOX: Monster is excluded; all other rarities use the requested weights.
-    "Beyond": 1, "Kryora": 2, "Raiden": 3, "Yugen": 8,
-    "Shinsei": 11, "Kiwami": 15, "Kami": 18, "Ten": 18,
-    "Hoshi": 20,
-}
-
-async def get_kbox_tier_card(conn, user_id, allowed_rarities):
-    """Pick a card from the selected Kbox's rarity ceiling."""
-    rows = await conn.fetch("""
-        SELECT c.card_id, c.name, c.type, c.file_id, c.rarity, c.collection, c.is_locked,
-               COALESCE(uc.amount, 0) AS owned_amount
-        FROM cards c
-        LEFT JOIN user_cards uc ON uc.card_id = c.card_id AND uc.user_id = $1
-        WHERE c.rarity = ANY($2::text[])
-          AND c.is_locked = FALSE
-    """, user_id, allowed_rarities)
-    if not rows:
+    available = [rarity for rarity in DROP_RARITY_WEIGHTS if rarity in cards_by_rarity]
+    if not available:
         return None
-    by_rarity = {}
-    for row in rows:
-        by_rarity.setdefault(row["rarity"] or "Ten", []).append(row)
-    rarities = list(by_rarity)
-    weights = [KBOX_RARITY_WEIGHTS.get(r, 1) for r in rarities]
-    selected = random.choices(rarities, weights=weights, k=1)[0]
-    return random.choice(by_rarity[selected])
+    weights = [DROP_RARITY_WEIGHTS[rarity] for rarity in available]
+    selected_rarity = random.choices(available, weights=weights, k=1)[0]
+    return random.choice(cards_by_rarity[selected_rarity])
 
 
 async def add_user_card_with_limit(conn, user_id, card_id, amount=1):
@@ -795,7 +813,7 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kachi_commands = {
         "/start", "/pre", "/gift", "/giftgp", "/kc", "/kprofile",
         "/khmode", "/resethmode", "/mm", "/kname", "/kachi", "/myre",
-        "/kslot", "/kdic", "/kbet", "/kbox", "/ksell", "/kdaily",
+        "/kslot", "/kdic", "/kbet", "/ksell",
         "/edit", "/kfav", "/kgift", "/rngift", "/card", "/collection",
         "/ktop", "/dailytop", "/kredeem", "/kgtop", "/ksearch",
         "/kclist", "/cardlist", "/seelock", "/see", "/send", "/admin",
@@ -988,36 +1006,6 @@ def get_mention(user_id, name):
     clean_name = (name or "User").replace("<", "&lt;").replace(">", "&gt;")
     return f'<a href="tg://user?id={user_id}">{clean_name}</a>'
 
-async def get_weighted_random_card(conn):
-    # Regular drops include unlocked Supreme (rarest) and all normal rarities.
-    all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'")
-    if not all_cards:
-        all_cards = await conn.fetch("SELECT card_id, name, type, file_id, rarity, collection, is_locked FROM cards WHERE is_locked = FALSE AND rarity <> 'KNFT'")
-        if not all_cards:
-            return None
-
-    # Pick the rarity first, then a random card within that rarity. This keeps
-    # rarity odds stable even when one rarity contains more cards than another.
-    rarity_weights = {
-        'Beyond': 1,      # 🪞 Supreme
-        'Kryora': 2,      # ✨ Cataphract
-        'Raiden': 3,      # ⚡ Crossverse
-        'Monster': 4,     # 🧪 Monster (normal drops only)
-        'Yugen': 8,       # Divine
-        'Shinsei': 11,    # Mystical
-        'Kiwami': 15,     # Legendary
-        'Kami': 18,       # Rare
-        'Ten': 18,        # Common
-        'Hoshi': 20,      # Uncommon
-    }
-    cards_by_rarity = {}
-    for card in all_cards:
-        cards_by_rarity.setdefault(card.get('rarity') or 'Ten', []).append(card)
-
-    available_rarities = list(cards_by_rarity)
-    weights = [rarity_weights.get(rarity, 50) for rarity in available_rarities]
-    selected_rarity = random.choices(available_rarities, weights=weights, k=1)[0]
-    return random.choice(cards_by_rarity[selected_rarity])
 
 async def check_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     """Require current membership in the Main Group in every chat."""
@@ -1147,10 +1135,7 @@ async def gift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         async with db_pool.acquire() as conn:
             async with conn.transaction():
-                card = await conn.fetchrow(
-                    "SELECT card_id, name, type, file_id, rarity, collection "
-                    "FROM cards ORDER BY RANDOM() LIMIT 1"
-                )
+                card = await get_weighted_random_card(conn)
                 if not card:
                     return await _safe_reply_text(msg, "❌ Gift ပေးဖို့ ကဒ်မရှိသေးပါဘူး။")
 
@@ -1237,7 +1222,7 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML"
                 )
 
-            card = await get_pre_kbox_weighted_card(conn, user.id)
+            card = await get_weighted_random_card(conn)
             if not card:
                 return await _safe_reply_text(msg, 
                     "❌ No eligible cards available right now."
@@ -1353,11 +1338,11 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             u_row = await conn.fetchrow("SELECT referred_by FROM users WHERE user_id = $1 FOR UPDATE", user.id)
                             if u_row and not u_row['referred_by']:
                                 await conn.execute("UPDATE users SET referred_by = $1 WHERE user_id = $2", inviter_id, user.id)
-                                await conn.execute("UPDATE users SET referral_count = referral_count + 1, coins = coins + 1000 WHERE user_id = $1", inviter_id)
+                                await conn.execute("UPDATE users SET referral_count = referral_count + 1, coins = coins + 50 WHERE user_id = $1", inviter_id)
                                 try:
                                     asyncio.create_task(context.bot.send_message(
                                         inviter_id,
-                                        f"🎉 New Referral!\n{get_mention(user.id, user.first_name)} joined using your referral link. You received +1000 Kachi 🩸",
+                                        f"🎉 New Referral!\n{get_mention(user.id, user.first_name)} joined using your referral link. You received +50 Kachi 🩸",
                                         parse_mode="HTML"
                                     ))
                                 except Exception:
@@ -1454,52 +1439,6 @@ Kachi Balance : {coins}"""
     ])
 
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML", reply_markup=keyboard)
-
-@restricted_command
-async def kdaily_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_main_group_restriction(update, context):
-        return
-    if not await check_force_join(update, context):
-        return
-    user = update.effective_user
-    chat = update.effective_chat
-    msg = update.message
-    msg_id = msg.message_id
-    await register_user_group(user, chat, context)
-
-    now = int(time.time())
-    cooldown = 86400
-
-    async with db_pool.acquire() as conn:
-        async with conn.transaction():
-            user_row = await conn.fetchrow("SELECT last_kdaily, coins, name FROM users WHERE user_id = $1 FOR UPDATE", user.id)
-            last_claim = user_row['last_kdaily'] if user_row else 0
-            current_coins = user_row['coins'] if user_row else 1000
-            display_name = user_row['name'] if user_row else user.first_name
-
-            if now - last_claim < cooldown:
-                remaining = cooldown - (now - last_claim)
-                hours = remaining // 3600
-                mins = (remaining % 3600) // 60
-                secs = remaining % 60
-                time_str = f"{hours}h {mins}m {secs}s" if hours > 0 else (f"{mins}m {secs}s" if mins > 0 else f"{secs}s")
-                return await _safe_reply_text(msg, 
-                    f"⏳ မင်္ဂလာပါ {get_mention(user.id, display_name)}၊ /kdaily ဆုလက်ဆောင်ကို 24 နာရီမှ တစ်ကြိမ်သာ ထုတ်ယူနိုင်ပါသည်။\n"
-                    f"⏱ ကျန်ရှိသောအချိန်: {time_str}",
-                    parse_mode="HTML"
-                )
-
-            new_coins = current_coins + 5000
-            await conn.execute("UPDATE users SET coins = $1, last_kdaily = $2 WHERE user_id = $3", new_coins, now, user.id)
-
-    await _safe_reply_text(msg, 
-        f"🎁 Daily Kachi Claimed Successfully!\n\n"
-        f"👤 User: {get_mention(user.id, display_name)}\n"
-        f"💎 Reward: +5000 Kachi 🩸\n"
-        f"💰 Total Balance: {new_coins} Kachi\n\n"
-        f"<i>ကျေးဇူးတင်ပါတယ်! မနက်ဖြန်လည်း ထပ်မံလာရောက် ထုတ်ယူနိုင်ပါပြီ ✨</i>",
-        parse_mode="HTML"
-    )
 
 @restricted_command
 async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1607,7 +1546,7 @@ async def unlock_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await conn.execute("UPDATE cards SET is_locked = FALSE WHERE card_id = $1", context.args[0].strip())
             return await _safe_reply_text(update.effective_message, 
-                f"✅ Card ID <code>{context.args[0].strip()}</code> ({card['name']}) has been successfully unlocked and can now drop in drops & Kboxes!",
+                f"✅ Card ID <code>{context.args[0].strip()}</code> ({card['name']}) has been successfully unlocked and can now drop in regular drops!",
                 parse_mode="HTML"
             )
 
@@ -1636,12 +1575,12 @@ async def lock_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await conn.execute("UPDATE cards SET is_locked = TRUE WHERE card_id = $1", context.args[0].strip())
             return await _safe_reply_text(update.effective_message, 
-                f"🔒 Card ID <code>{context.args[0].strip()}</code> ({card['name']}) has been successfully locked and will no longer drop in drops & Kboxes!",
+                f"🔒 Card ID <code>{context.args[0].strip()}</code> ({card['name']}) has been successfully locked and will no longer drop in regular drops!",
                 parse_mode="HTML"
             )
 
 async def send_character_spawn(context, chat_id, card, reply_to_message_id=None, quiz_passed=False):
-    high_rarities = {"Monster", "Kryora", "Shinsei", "Raiden", "Yugen"}
+    high_rarities = {"Beyond", "Kryora", "Raiden", "Monster"}
     if card.get('rarity') in high_rarities and not quiz_passed:
         correct = random.randint(1, 4)
         buttons = [[
@@ -1722,16 +1661,6 @@ async def send_character_spawn(context, chat_id, card, reply_to_message_id=None,
             )
     except Exception as e:
         print(f"Could not persist active character spawn: {e}")
-    try:
-        await context.bot.edit_message_reply_markup(
-            chat_id=chat_id,
-            message_id=msg.message_id,
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("Use Reply With .k", callback_data="k_prompt_noop", style="primary")
-            ]])
-        )
-    except Exception as e:
-        print(f"Could not attach spawn name button: {e}")
     asyncio.create_task(run_character_drop_timer(context, msg.message_id))
     return msg
 
@@ -1954,6 +1883,11 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "UPDATE cards SET drop_catches = drop_catches + 1 WHERE card_id = $1",
                     drop['card_id']
                 )
+                # Successful catch reward: add 50 Kachi to the user's balance.
+                await conn.execute(
+                    "UPDATE users SET coins = COALESCE(coins, 0) + 50 WHERE user_id = $1",
+                    user.id
+                )
                 await check_and_auto_lock_card(conn, drop['card_id'])
                 owned_amount = await conn.fetchval(
                     "SELECT amount FROM user_cards WHERE user_id = $1 AND card_id = $2",
@@ -2018,7 +1952,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     collection_label = f"{collection} ({collection_count}/{collection_total})"
     caption = (f"🐣 Congratulations , {get_mention(user.id, user.first_name)} You got A new Character\n\n"
                f"❀Cᴀʀᴅ - {_plain_text(html.escape(card['name']))}\n         ✿ {card['card_id']}\n"
-               f"❀RARITY - {rarity}\n      ✿ {html.escape(collection_label)}")
+               f"❀RARITY - {rarity}\n      ✿ {html.escape(collection_label)}\n\n💰 Kachi +50")
     async with db_pool.acquire() as conn:
         harem_total = await conn.fetchval(
             "SELECT COALESCE(SUM(amount), 0) FROM user_cards WHERE user_id=$1", user.id
@@ -3117,7 +3051,7 @@ async def dailytop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
         else:
             lines.append("ဒီနေ့ ကတ်ကောက်ထားသူ မရှိသေးပါ။")
-        lines.extend(["", "📌 အလိုအလျောက်ကျလာတဲ့ ကတ်ကို အောင်မြင်စွာ ကောက်ယူသူများသာ ပါဝင်ပါတယ်။", "/pre နဲ့ /kbox ကတ်တွေ မပါဝင်ပါ။"])
+        lines.extend(["", "📌 အလိုအလျောက်ကျလာတဲ့ ကတ်ကို အောင်မြင်စွာ ကောက်ယူသူများသာ ပါဝင်ပါတယ်။", "/pre ကတ်တွေ မပါဝင်ပါ။"])
         return await _safe_reply_text(msg, "\n".join(lines), parse_mode="HTML")
     except Exception as e:
         print(f"/dailytop failed: {type(e).__name__}: {e}")
@@ -3141,7 +3075,7 @@ async def render_tdc_page(bot, chat_id, claim_date, page):
     for i,row in enumerate(chunk):
         rank=page*page_size+i; prefix=medals[rank] if rank<3 else "☞"
         lines.append(f"{prefix} {get_mention(row['user_id'],row['name'])} — {row['total_catches']} catches")
-    lines.extend(["▰▱▰▱▰▱▰▱▰▱▰",f"Page {page+1}/{pages}","Only successful automatic card drops are counted. /pre and /kbox are excluded."])
+    lines.extend(["▰▱▰▱▰▱▰▱▰▱▰",f"Page {page+1}/{pages}","Only successful automatic card drops are counted. /pre is excluded."])
     nav=[]
     if page>0: nav.append(InlineKeyboardButton("◀️ Back",callback_data=f"tdcpage_{claim_date.isoformat()}_{page-1}"))
     if page+1<pages: nav.append(InlineKeyboardButton("Next ▶️",callback_data=f"tdcpage_{claim_date.isoformat()}_{page+1}"))
@@ -3271,7 +3205,7 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             print(f"KNFT card log failed: {type(log_error).__name__}: {log_error}")
         return await _safe_reply_text(
             update.effective_message,
-            f"✅ 💠 KNFT card added successfully!\n\n🆔 ID: <code>{html.escape(knft_id)}</code>\n🎴 Name: {html.escape(knft_name)}\n🌟 Rarity: 💠 KNFT\n📚 Collection: {html.escape(knft_collection)}\n🔒 Admin sales only — excluded from /pre and /kbox.",
+            f"✅ 💠 KNFT card added successfully!\n\n🆔 ID: <code>{html.escape(knft_id)}</code>\n🎴 Name: {html.escape(knft_name)}\n🌟 Rarity: 💠 KNFT\n📚 Collection: {html.escape(knft_collection)}\n🔒 Admin sales only — excluded from /pre.",
             parse_mode="HTML"
         )
 
@@ -3466,6 +3400,55 @@ async def add_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard_rows)
     )
 
+
+
+async def reveal_forwarded_spawn_in_dm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Forwarding an active Kachi spawn to the bot DM reveals its /mm name."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or msg.chat.type != "private":
+        return
+    is_forwarded = bool(
+        getattr(msg, "forward_date", None) or getattr(msg, "forward_from", None)
+        or getattr(msg, "forward_from_chat", None) or getattr(msg, "forward_sender_name", None)
+        or getattr(msg, "forward_origin", None)
+    )
+    if not is_forwarded or not (msg.photo or msg.video):
+        return
+    media_file_id = msg.photo[-1].file_id if msg.photo else msg.video.file_id
+    matched = None
+    # Prefer an unexpired in-memory spawn, which uniquely identifies the exact
+    # live drop even when the same image is used by multiple cards.
+    for drop in active_card_drops.values():
+        card = drop.get("card") or {}
+        if (card.get("file_id") == media_file_id and not drop.get("ended")
+                and time.time() < float(drop.get("expires_at") or 0)):
+            if matched is None or float(drop.get("expires_at") or 0) > float(matched.get("expires_at") or 0):
+                matched = drop
+    card_data = matched.get("card") if matched else None
+    if not card_data:
+        # Fallback for a bot restart: only reveal when this media maps to one
+        # unambiguous card record in the database.
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT card_id,name,type,file_id,rarity,collection FROM cards WHERE file_id=$1 LIMIT 2",
+                media_file_id
+            )
+        if len(rows) != 1:
+            return
+        card_data = dict(rows[0])
+    name = str(card_data.get("name") or "").strip()
+    if not name:
+        return
+    claim_command = f"/mm {name}"
+    display_command = f"/mm {_plain_text(html.escape(name))}"
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("📋 Copy Name", copy_text=CopyTextButton(text=claim_command), style="success")
+    ]])
+    await _safe_reply_text(msg, f"Use This - {display_command}", parse_mode="HTML", reply_markup=keyboard)
+    # Prevent the admin-only import handlers from treating this spawn forward
+    # as a malformed Character Catcher import.
+    raise ApplicationHandlerStop
 
 
 @restricted_command
@@ -3840,8 +3823,8 @@ async def del_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @restricted_command
 async def edit_card_rarity_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return await _safe_reply_text(update.effective_message, "❌ ဒီ Command ကို Bot Admin ပဲ အသုံးပြုနိုင်ပါတယ်။")
+    if not await _is_card_admin_user(update.effective_user.id):
+        return await _safe_reply_text(update.effective_message, "❌ ဒီ Command ကို Bot Admin နဲ့ Card Admin တွေပဲ အသုံးပြုနိုင်ပါတယ်။")
     if not context.args:
         return await _safe_reply_text(update.effective_message, "အသုံးပြုပုံ — /edit [Card ID]")
     card_id = context.args[0].strip()
@@ -4514,108 +4497,6 @@ async def run_kslot_task(bot, chat_id, query, user_id, display_name, bet_amount)
         pass
 
 @restricted_command
-async def kbox_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await check_force_join(update, context):
-        return
-    user = update.effective_user
-    chat = update.effective_chat
-    msg = update.effective_message
-    await register_user_group(user, chat, context)
-
-    if not context.args:
-        return await _safe_reply_text(
-            msg,
-            "🎁 Kachi Box\n\n"
-            "/kbox 1 — 500 Kachi (Common မှ Rare)\n"
-            "/kbox 2 — 1,000 Kachi (Common မှ Mystical)\n"
-            "/kbox 3 — 2,000 Kachi (Common မှ Divine)\n"
-            "/kbox 4 — 3,500 Kachi (Common မှ Crossverse)\n"
-            "/kbox 5 — 6,500 Kachi (Common မှ Supreme)\n\n"
-            "ဖွင့်လိုသော Box နံပါတ်ကို ရွေးပြီး ခေါ်ပါ။",
-            parse_mode="HTML"
-        )
-
-    try:
-        tier = int(context.args[0])
-    except (ValueError, TypeError):
-        return await _safe_reply_text(msg, "❌ /kbox 1 မှ /kbox 5 အထိသာ အသုံးပြုနိုင်ပါတယ်။")
-    if tier not in KBOX_TIERS or len(context.args) != 1:
-        return await _safe_reply_text(msg, "❌ အသုံးပြုပုံ: /kbox 1 မှ /kbox 5")
-    if user.id in active_kbox_users:
-        return await _safe_reply_text(msg, "❌ သင့် Kbox ဖွင့်နေဆဲပါ။ ပြီးဆုံးသည်အထိ စောင့်ပေးပါ။")
-
-    now = int(time.time())
-    cooldown = 86400
-    cost, allowed_rarities, max_rarity = KBOX_TIERS[tier]
-    active_kbox_users.add(user.id)
-    try:
-        async with db_pool.acquire() as conn:
-            async with conn.transaction():
-                user_row = await conn.fetchrow(
-                    "SELECT kbox_count, last_kbox_reset, coins, name FROM users WHERE user_id = $1 FOR UPDATE",
-                    user.id
-                )
-                if not user_row:
-                    return await _safe_reply_text(msg, "❌ User account မတွေ့ပါ။ /start ကို အရင်နှိပ်ပေးပါ။")
-                kbox_count = user_row["kbox_count"] or 0
-                last_reset = user_row["last_kbox_reset"] or 0
-                balance = user_row["coins"] or 0
-                display_name = user_row["name"] or user.first_name
-                if now - last_reset >= cooldown:
-                    kbox_count = 0
-                    last_reset = now
-                if kbox_count >= 7:
-                    remaining = max(0, cooldown - (now - last_reset))
-                    return await _safe_reply_text(
-                        msg,
-                        f"⏳ တစ်နေ့လျှင် Kbox 7 ကြိမ်သာ ဖွင့်နိုင်ပါတယ်။ ကျန်ချိန် {remaining // 3600}h {(remaining % 3600) // 60}m",
-                        parse_mode="HTML"
-                    )
-                if balance < cost:
-                    return await _safe_reply_text(msg, f"❌ Kachi မလုံလောက်ပါ။ လိုအပ်ချက် {cost:,} / လက်ကျန် {balance:,} Kachi")
-
-                card = await get_kbox_tier_card(conn, user.id, allowed_rarities)
-                if not card:
-                    return await _safe_reply_text(msg, "❌ ဒီ Box အတွက် ရနိုင်တဲ့ကတ် မရှိသေးပါ။ နောက်မှ ထပ်စမ်းပါ။ Kachi မဖြတ်ထားပါ။")
-                added = await add_user_card_with_limit(conn, user.id, card["card_id"], 1)
-                if not added:
-                    return await _safe_reply_text(msg, "❌ ဒီကတ်ကို ထည့်လို့မရပါ။ Kachi မဖြတ်ထားပါ။")
-                await check_and_auto_lock_card(conn, card["card_id"])
-                new_balance = balance - cost
-                kbox_count += 1
-                await conn.execute(
-                    "UPDATE users SET coins = $1, kbox_count = $2, last_kbox_reset = $3 WHERE user_id = $4",
-                    new_balance, kbox_count, last_reset, user.id
-                )
-
-        rarity = card.get("rarity", "Ten")
-        caption = (
-            f"🎉 Kbox {tier} Opened! {get_mention(user.id, display_name)}\n\n"
-            f"🎴 Card: {card['name']}\n"
-            f"🆔 ID: <code>{card['card_id']}</code>\n"
-            f"🌟 Rarity: {get_rarity_display(rarity)}\n"
-            f"📚 Collection: {card.get('collection') or 'N/A'}\n\n"
-            f"💸 Cost: {cost:,} Kachi\n"
-            f"💰 Balance: {new_balance:,} Kachi\n"
-            f"🔎 Check: /kc"
-        )
-        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Harem ❄️", switch_inline_query_current_chat=f"harem.{user.id}", style="success")]])
-        try:
-            if card["type"] == "photo":
-                await _safe_reply_photo(msg, photo=card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard)
-            else:
-                await _safe_reply_video(msg, video=card["file_id"], caption=caption, parse_mode="HTML", reply_markup=keyboard)
-        except Exception as media_error:
-            print(f"Kbox card media send failed: {media_error}")
-            await _safe_reply_text(msg, caption, parse_mode="HTML", reply_markup=keyboard)
-    except Exception as e:
-        print(f"Kbox error: {type(e).__name__}: {e}")
-        await _safe_reply_text(msg, "❌ Kbox ဖွင့်ရာတွင် အမှားဖြစ်နေပါတယ်။ ခဏနေမှ ထပ်စမ်းပါ။")
-    finally:
-        active_kbox_users.discard(user.id)
-
-
-@restricted_command
 async def knft_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Show details and the top eight owners of a KNFT card."""
     if not await check_force_join(update, context):
@@ -4697,10 +4578,9 @@ async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if total_requested > 5:
         return await _safe_reply_text(msg, "❌ တစ်ကြိမ်မှာ အများဆုံး 5 ကတ်အထိပဲ ရောင်းနိုင်ပါတယ်။")
 
-    price_ranges = {
-        "Ten": (500, 1000), "Hoshi": (600, 1100), "Kami": (800, 1200),
-        "Kiwami": (1000, 2000), "Shinsei": (2800, 4800), "Yugen": (4600, 6999),
-        "Monster": (5000, 8000), "Raiden": (6500, 8800), "Kryora": (8000, 12000),
+    sell_prices = {
+        "Ten": 10, "Hoshi": 15, "Kami": 20, "Kiwami": 40,
+        "Shinsei": 60, "Yugen": 75, "Monster": 85,
     }
     sold_lines = []
     total_payout = 0
@@ -4712,14 +4592,13 @@ async def ksell_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if not card:
                         raise ValueError(f"Card ID {card_id} မတွေ့ပါ။")
                     rarity = card["rarity"] or "Ten"
-                    if rarity in ("KNFT", "Beyond") or rarity not in price_ranges:
+                    if rarity in ("KNFT", "Beyond", "Kryora", "Raiden") or rarity not in sell_prices:
                         raise ValueError(f"{card['name']} ကတ်ကို ရောင်းလို့မရပါ။")
                     owned = await conn.fetchrow("SELECT amount FROM user_cards WHERE user_id=$1 AND card_id=$2 FOR UPDATE", user.id, card_id)
                     owned_amount = int(owned["amount"] if owned else 0)
                     if owned_amount < amount:
                         raise ValueError(f"{card['name']} ကို {owned_amount} ကတ်ပဲ ပိုင်ဆိုင်ထားပါတယ်။")
-                    low, high = price_ranges[rarity]
-                    payout = sum(random.randint(low, high) for _ in range(amount))
+                    payout = sell_prices[rarity] * amount
                     if owned_amount == amount:
                         await conn.execute("DELETE FROM user_cards WHERE user_id=$1 AND card_id=$2", user.id, card_id)
                     else:
@@ -5347,28 +5226,19 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     col_name = card.get('collection') or "N/A"
     lock_str = "\n🔒 Status: Locked" if card.get('is_locked') else ""
 
-    if r == 'Beyond':
-        coin_value = "280000-300000"
-    elif r == 'Monster':
-        coin_value = "Not Set"
-    elif r == 'Raiden':
-        coin_value = "170000-200000"
-    elif r == 'Kryora':
-        coin_value = "150000-180000"
-    elif r == 'Yugen':
-        coin_value = "100000-120000"
-    elif r == 'Shinsei':
-        coin_value = "70000-90000"
-    elif r == 'Kiwami':
-        coin_value = "50000-64000"
-    elif r == 'Kami':
-        coin_value = "10000-20000"
-    elif r == 'Hoshi':
-        coin_value = "5000-7000"
-    elif r == 'Ten':
-        coin_value = "3000-5000"
-    else:
-        coin_value = "3000-5000"
+    user_sell_prices = {
+        "Beyond": "15,000-25,000",  # Supreme
+        "Kryora": "8,000-16,000",   # Cataphract
+        "Raiden": "3,000-5,000",    # Crossverse
+        "Monster": "2,500-4,000",
+        "Yugen": "800-1,500",
+        "Shinsei": "500-750",
+        "Kiwami": "300-450",
+        "Kami": "200-300",
+        "Hoshi": "150-200",
+        "Ten": "100-150",
+    }
+    coin_value = user_sell_prices.get(r, "Not Sellable" if r == "KNFT" else "N/A")
 
     caption_text = f"""🦋 Here We Go Character Information !
 
@@ -5381,7 +5251,7 @@ async def card_detail_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 ⚡ TOP 10 OWNERS OF THIS CHARACTER !
 {owners_str}
 
-❀ User Sell Price - {coin_value}{lock_str}"""
+❀ User Sell Price - {coin_value} Kachi{lock_str}"""
 
     is_video = (card['type'] == 'video') or (str(card['file_id']).startswith("BAA"))
 
@@ -5851,158 +5721,6 @@ async def trigger_card_drop(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
         await send_character_spawn(context, chat_id, card)
 
 
-async def run_kbox_task(bot, chat_id, query, user_id, display_name):
-    try:
-        loading_steps = [
-            "Card Opening Wait\nLoading... [ 25% ]",
-            "Card Opening Wait\nLoading... [ 50% ]",
-            "Card Opening Wait\nLoading... [ 75% ]",
-            "Card Opening Wait\nLoading... [ 100% ]"
-        ]
-
-        try:
-            await query.edit_message_text(loading_steps[0], parse_mode="HTML")
-        except Exception:
-            pass
-
-        for step in loading_steps[1:]:
-            await asyncio.sleep(0.6)
-            try:
-                await query.edit_message_text(step, parse_mode="HTML")
-            except Exception:
-                pass
-
-        await asyncio.sleep(0.6)
-
-        async with db_pool.acquire() as conn:
-            async with conn.transaction():
-                card = await get_pre_kbox_weighted_card(conn, user_id)
-                if not card:
-                    try:
-                        await query.edit_message_text(
-                            "❌ No eligible cards available right now.",
-                            parse_mode="HTML"
-                        )
-                    except Exception:
-                        pass
-                    # Return the Kbox fee if no eligible card can be awarded.
-                    await conn.execute("UPDATE users SET coins = coins + 1000, kbox_count = GREATEST(0, kbox_count - 1) WHERE user_id = $1", user_id)
-                    return
-
-                added = await add_user_card_with_limit(conn, user_id, card['card_id'], 1)
-                if not added:
-                    await conn.execute("UPDATE users SET coins = coins + 1000, kbox_count = GREATEST(0, kbox_count - 1) WHERE user_id = $1", user_id)
-                    try:
-                        await query.edit_message_text("❌ This card could not be added. Your Kbox fee was refunded.", parse_mode="HTML")
-                    except Exception:
-                        pass
-                    return
-                await check_and_auto_lock_card(conn, card['card_id'])
-
-        r = card.get('rarity', 'Ten')
-        r_display = get_rarity_display(r)
-        col_name = card.get('collection') or "N/A"
-
-        result_caption = f"""🎉 Congratulations! {get_mention(user_id, display_name)} You got a card!
-Card Name : {card['name']}
-Id : <code>{card['card_id']}</code>
-Rarity : {r_display}
-Collection : {col_name}
-
-🔍 Check: /kc
-📖 Details: /card {card['card_id']}"""
-
-        try:
-            if card['type'] == 'photo':
-                await bot.send_photo(
-                    chat_id=chat_id, photo=card['file_id'],
-                    caption=result_caption, parse_mode="HTML"
-                )
-            else:
-                await bot.send_video(
-                    chat_id=chat_id, video=card['file_id'],
-                    caption=result_caption, parse_mode="HTML"
-                )
-        except Exception as send_error:
-            print(f"Could not send Kbox card media: {send_error}")
-            try:
-                await query.edit_message_text(
-                    "❌ Your Kbox card was added, but its photo/video could not be displayed. Please contact an admin.",
-                    parse_mode="HTML"
-                )
-            except Exception:
-                pass
-        else:
-            try:
-                await query.message.delete()
-            except Exception:
-                pass
-    except Exception as e:
-        print(f"Error in run_kbox_task: {e}")
-        try:
-            await query.edit_message_text("❌ An error occurred while opening Kbox. Please try again later.", parse_mode="HTML")
-        except Exception:
-            pass
-    finally:
-        active_kbox_users.discard(user_id)
-
-
-# ---------------- Tiger vs Dragon Kachi betting game ----------------
-TG_BET_SECONDS = 60
-TG_NEXT_ROUND_SECONDS = 10
-TG_MAX_BET = 100000
-TG_CARD_SUITS = ("♠️", "♥️", "♦️", "♣️")
-TG_CARD_RANKS = (("A", 1), ("2", 2), ("3", 3), ("4", 4), ("5", 5),
-                 ("6", 6), ("7", 7), ("8", 8), ("9", 9), ("10", 10),
-                 ("J", 11), ("Q", 12), ("K", 13))
-
-
-def tg_game_keyboard(round_id, bot_username):
-    # Deep links open the bot DM directly; start payload selects the side.
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🐅  ကျား (T) လောင်းမယ်", url=f"https://t.me/{bot_username}?start=tg_{round_id}_T", style="success"),
-        InlineKeyboardButton("🐉  နဂါး (D) လောင်းမယ်", url=f"https://t.me/{bot_username}?start=tg_{round_id}_D", style="success")
-    ]])
-
-
-def tg_game_text(round_state, status="🟢 လောင်းကြေးဖွင့်ထားသည်"):
-    return (
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        "🐅 ကျားနဂါးတိုက်ပွဲ 🐉\n"
-        "TIGER  ⚔️  DRAGON\n"
-        "━━━━━━━━━━━━━━━━━━━━\n\n"
-        "🐅 ကျား TIGER\n"
-        f"💰 {round_state['tiger_total']:,} Kachi\n\n"
-        "🐉 နဂါး DRAGON\n"
-        f"💰 {round_state['dragon_total']:,} Kachi\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"⏳ {status}\n"
-        "💎 အများဆုံးလောင်းကြေး — 100,000 Kachi\n\n"
-        "👇 အောက်က ခလုတ်နဲ့ ဘက်ရွေးပြီး Bot DM မှာ လောင်းကြေးထည့်ပါ"
-    )
-
-
-def tg_result_text(round_state, tiger_label, dragon_label, result_label, winners):
-    text = (
-        "━━━━━━━━━━━━━━━━━━\n"
-        "🏁 TIGER  VS  DRAGON — RESULT\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"🐅 Tiger: {tiger_label}\n"
-        f"🐉 Dragon: {dragon_label}\n\n"
-        f"{result_label}\n\n"
-        f"🐅 Tiger Bet: {round_state['tiger_total']:,} Kachi\n"
-        f"🐉 Dragon Bet: {round_state['dragon_total']:,} Kachi\n\n"
-    )
-    if winners:
-        text += "🏆 WINNERS\n" + " · ".join(winners)
-    elif result_label.startswith("🤝"):
-        text += "🤝 သရေဖြစ်သည် — လောင်းကြေး 2x ပြန်ရရှိပါသည်။"
-    else:
-        text += "🏆 ဒီပွဲမှာ အနိုင်ရသူ မရှိပါ။"
-    return text
-
-
-@restricted_command
 async def tg_start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     global tg_game_task, tg_stop_requested
     user = update.effective_user
@@ -6381,8 +6099,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception: pass
         return
     if query and query.data and query.data.startswith("editrarity_"):
-        if query.from_user.id != ADMIN_ID:
-            return await query.answer("ဒီလုပ်ဆောင်ချက်ကို Bot Admin ပဲ အသုံးပြုနိုင်ပါတယ်။", show_alert=True)
+        if not await _is_card_admin_user(query.from_user.id):
+            return await query.answer("ဒီလုပ်ဆောင်ချက်ကို Bot Admin နဲ့ Card Admin တွေပဲ အသုံးပြုနိုင်ပါတယ်။", show_alert=True)
         payload = query.data[len("editrarity_"):]
         card_id, rarity = payload.rsplit("_", 1)
         allowed = {"Beyond", "Monster", "Raiden", "Kryora", "Yugen", "Shinsei", "Kiwami", "Kami", "Hoshi", "Ten"}
@@ -6587,7 +6305,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         medals=["🥇","🥈","🥉"]
         for i,row in enumerate(chunk):
             rank=page*15+i; prefix=medals[rank] if rank<3 else "☞"; lines.append(f"{prefix} {get_mention(row['user_id'],row['name'])} — {row['total_catches']} catches")
-        lines.extend(["▰▱▰▱▰▱▰▱▰▱▰",f"Page {page+1}/{pages}","Only successful automatic card drops are counted. /pre and /kbox are excluded."])
+        lines.extend(["▰▱▰▱▰▱▰▱▰▱▰",f"Page {page+1}/{pages}","Only successful automatic card drops are counted. /pre is excluded."])
         nav=[]
         if page>0: nav.append(InlineKeyboardButton("◀️ Back",callback_data=f"tdcpage_{date.isoformat()}_{page-1}"))
         if page+1<pages: nav.append(InlineKeyboardButton("Next ▶️",callback_data=f"tdcpage_{date.isoformat()}_{page+1}"))
@@ -6912,46 +6630,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         return await query.answer("✅ Cards purchased and removed successfully!")
-
-    if data.startswith("kbox_open_"):
-        allowed_uid = int(data.split("_")[2])
-        if user.id != allowed_uid:
-            return await query.answer("❌ This is not your Kbox button!", show_alert=True)
-
-        if user.id in active_kbox_users:
-            return await query.answer("❌ သင့်၏ Kbox တစ်ခုမှာ ယခုလက်ရှိ ဖွင့်ဆိုဆဲဖြစ်ပါသည်၊ ပြီးဆုံးသည်အထိ စောင့်ပါရန်။", show_alert=True)
-        active_kbox_users.add(user.id)
-
-        now = int(time.time())
-        cooldown = 86400
-
-        async with db_pool.acquire() as conn:
-            async with conn.transaction():
-                user_row = await conn.fetchrow("SELECT coins, name, kbox_count, last_kbox_reset FROM users WHERE user_id = $1 FOR UPDATE", user.id)
-                current_coins = user_row['coins'] if user_row else 1000
-                display_name = user_row['name'] if user_row else user.first_name
-                kbox_count = user_row['kbox_count'] if user_row else 0
-                last_kbox_reset = user_row['last_kbox_reset'] if user_row else 0
-
-                if now - last_kbox_reset >= cooldown:
-                    kbox_count = 0
-                    last_kbox_reset = now
-
-                if kbox_count >= 7:
-                    active_kbox_users.discard(user.id)
-                    return await query.answer("❌ /kbox ကို တစ်နေ့လျှင် 7 ကြိမ်သာ ဖွင့်လှစ်နိုင်ပါတော့သည်။", show_alert=True)
-
-                if current_coins < 1000:
-                    active_kbox_users.discard(user.id)
-                    return await query.answer(f"❌ Insufficient Kachi! You need 1000 Kachi (Current: {current_coins}).", show_alert=True)
-
-                new_balance = current_coins - 1000
-                kbox_count += 1
-                await conn.execute("UPDATE users SET coins = $1, kbox_count = $2, last_kbox_reset = $3 WHERE user_id = $4", new_balance, kbox_count, last_kbox_reset, user.id)
-
-        asyncio.create_task(run_kbox_task(context.bot, chat_id, query, user.id, display_name))
-        await query.answer("🎉 Opening Kbox...")
-        return
 
     if data.startswith("khset_"):
         parts = data.split("_")
@@ -7524,8 +7202,8 @@ DOT_COMMANDS = {
     "start": start_cmd, "pre": pre_cmd, "gift": gift_cmd, "giftgp": giftgp_cmd, "kc": check_kc_cmd,
     "kprofile": kprofile_cmd, "khmode": khmode_cmd, "resethmode": resethmode_cmd,
     "mm": mm_cmd, "kname": kname_cmd, "kachi": kachi_cmd, "myre": myre_cmd,
-    "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "kbox": kbox_cmd, "ksell": ksell_cmd,
-    "kdaily": kdaily_cmd, "edit": edit_card_rarity_cmd,
+    "kslot": kslot_cmd, "kdic": kdic_cmd, "kbet": kbet_cmd, "ksell": ksell_cmd,
+    "edit": edit_card_rarity_cmd,
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
     "card": card_detail_cmd, "knft": knft_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
@@ -7854,9 +7532,7 @@ def main():
     app.add_handler(CommandHandler("kslot", kslot_cmd))  
     app.add_handler(CommandHandler("kdic", kdic_cmd))
     app.add_handler(CommandHandler("kbet", kbet_cmd))
-    app.add_handler(CommandHandler("kbox", kbox_cmd))
     app.add_handler(CommandHandler("ksell", ksell_cmd))
-    app.add_handler(CommandHandler("kdaily", kdaily_cmd))
     app.add_handler(CommandHandler("edit", edit_card_rarity_cmd))
     app.add_handler(CommandHandler("kfav", kfav_cmd))
     app.add_handler(CommandHandler("kgift", kgift_cmd))
@@ -7919,6 +7595,7 @@ def main():
 
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(InlineQueryHandler(inline_query_handler))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), reveal_forwarded_spawn_in_dm), group=-3)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), import_character_catcher_forward), group=1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), import_forwarded_card_log), group=1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND), tg_bet_amount_handler), group=-1)
