@@ -168,8 +168,8 @@ ADMIN_ONLY_COMMANDS = {
     "/giftgp", "/addadmin", "/unadmin", "/unlock", "/lock", "/spw",
     "/kclist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
-    "/code", "/kac", "/fixcard", "/ttcard", "/del",
-    "/cardlist", "/send", "/seelock", "/glist", "/stats", "/broadcast",
+    "/code", "/kac", "/fixcard", "/ttcard",
+    "/send", "/seelock", "/glist", "/stats", "/broadcast",
     "/tg", "/stoptg", "/reset3x", "/got", "/rngift", "/spwg", "/bid",
 }
 
@@ -320,6 +320,7 @@ async def _init_db_once():
             CREATE TABLE IF NOT EXISTS users (
                 user_id BIGINT PRIMARY KEY,
                 name TEXT,
+                username TEXT,
                 coins BIGINT DEFAULT 1000,
                 selected_card_id TEXT,
                 is_card_admin BOOLEAN DEFAULT FALSE,
@@ -492,6 +493,7 @@ async def _init_db_once():
         """)
 
         try:
+            await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT;")
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS selected_card_id TEXT;")
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_card_admin BOOLEAN DEFAULT FALSE;")
             await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS started_in_pm BOOLEAN DEFAULT FALSE;")
@@ -915,15 +917,23 @@ async def register_user_group(user, chat, context: ContextTypes.DEFAULT_TYPE = N
         user_cached = user_id in seen_registered_users if user_id else True
         group_cached = chat_id in seen_registered_groups if chat_id else True
 
+        # Keep the latest Telegram username for the admin /kclist view,
+        # including users already present in the in-memory registration cache.
+        if user_id:
+            async with db_pool.acquire() as user_conn:
+                await user_conn.execute("""
+                    INSERT INTO users (user_id, name, username, coins)
+                    VALUES ($1, $2, $3, 1000)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        username = EXCLUDED.username
+                """, user_id, user.first_name, user.username)
+
         if user_cached and group_cached:
             return
 
         async with db_pool.acquire() as conn:
             if user_id:
-                await conn.execute("""
-                    INSERT INTO users (user_id, name, coins) VALUES ($1, $2, 1000)
-                    ON CONFLICT(user_id) DO UPDATE SET name = EXCLUDED.name
-                """, user_id, user.first_name)
                 seen_registered_users.add(user_id)
 
             if chat_id:
@@ -2095,7 +2105,7 @@ async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, msg_id: i
 async def render_kclist_page(update_or_query, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
     msg_id = update_or_query.message.message_id if isinstance(update_or_query, Update) and update_or_query.message else None
     async with db_pool.acquire() as conn:
-        users = await conn.fetch("SELECT user_id, name, coins FROM users ORDER BY coins DESC, user_id ASC")
+        users = await conn.fetch("SELECT user_id, name, username, coins FROM users ORDER BY coins DESC, user_id ASC")
 
     if not users:
         text = "👥 User list is empty."
@@ -2104,7 +2114,7 @@ async def render_kclist_page(update_or_query, context: ContextTypes.DEFAULT_TYPE
         else:
             return await update_or_query.edit_message_text(text, parse_mode="HTML")
 
-    per_page = 10
+    per_page = 20
     total_users = len(users)
     total_pages = (total_users + per_page - 1) // per_page
     page = max(0, min(page, total_pages - 1))
@@ -2116,10 +2126,14 @@ async def render_kclist_page(update_or_query, context: ContextTypes.DEFAULT_TYPE
     user_text_list = []
     for idx, u in enumerate(current_users, start=start_idx + 1):
         mention = get_mention(u['user_id'], u['name'] or "User")
-        user_text_list.append(f"{idx}. {mention} (ID: <code>{u['user_id']}</code>) — {u['coins']} Kachi 🩸")
+        username_text = f"@{html.escape(u['username'])}" if u['username'] else "No username"
+        user_text_list.append(
+            f"{idx}. {mention} (ID: <code>{u['user_id']}</code>)\n"
+            f"   Username: {username_text} — {int(u['coins'] or 0):,} Kachi 🩸"
+        )
 
     users_str = "\n".join(user_text_list)
-    text = f"""💰 Kachi Users List (Page {page + 1}/{total_pages})
+    text = f"""💰 Kachi Users List (Page {page + 1}/{total_pages})\n👥 20 users per page
 
 {users_str}"""
 
@@ -2205,6 +2219,72 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 Card Admin tools may also include /edname, /cll, /ncll, /cad, /see and /collection."""
 
     await _safe_reply_text(update.effective_message, text, parse_mode="HTML")
+
+@restricted_command
+async def subadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not await _is_card_admin_user(user.id):
+        return await _safe_reply_text(
+            update.effective_message,
+            "❌ Bot Admin / Card Admin သာ အသုံးပြုနိုင်ပါတယ်။"
+        )
+
+    text = """🛡️ <b>CARD ADMIN COMMAND GUIDE</b>
+<b>ကဒ် Admin များအတွက် အသုံးပြုနိုင်သော Commands</b>
+
+<b>1. /cad [ID] [1x/2x]</b>
+မြန်မာ — သတ်မှတ်ထားတဲ့ ကဒ်ကို ယူရန်။ တစ်နေ့ ၅ ကဒ်အထိသာ ယူနိုင်ပြီး အဲဒီနေ့မှာ အနည်းဆုံး ၇ ကဒ် Add လုပ်ထားရပါမယ်။
+English — Claim 1x or 2x copies of a card. Daily limit: 5 copies; add at least 7 cards that day first.
+
+<b>2. /edit [ID] [ID] ...</b>
+မြန်မာ — ကဒ် ID တစ်ခု သို့မဟုတ် အများကြီးရဲ့ Rarity ကို ပြောင်းရန်။ ပြီးရင် ပေါ်လာတဲ့ Rarity ခလုတ်ကို ရွေးပါ။
+English — Change the rarity of one or multiple cards. Select the desired rarity from the buttons.
+
+<b>3. /edname [Card ID]</b>
+မြန်မာ — သတ်မှတ်ထားတဲ့ ကဒ်နာမည်ကို ပြောင်းရန်။
+English — Edit a card's name.
+
+<b>4. /cll [Card ID] / [Collection]</b>
+မြန်မာ — ကဒ်ရဲ့ Collection ကို သတ်မှတ်/ပြောင်းရန်။ ID အများကြီးကို တစ်ကြောင်းစီ ရေးနိုင်ပါတယ်။
+English — Set or change card collections. Multiple entries can be provided, one per line.
+
+<b>5. /ncll</b>
+မြန်မာ — Collection အလိုက် ကဒ်စာရင်းကို ကြည့်ရန်။
+English — Browse cards grouped by collection.
+
+<b>6. /see</b>
+မြန်မာ — Rarity ရွေးပြီး အဲဒီ Rarity ထဲက ကဒ်တွေကို ကြည့်ရန်။
+English — Choose a rarity and browse its cards.
+
+<b>7. /collection</b>
+မြန်မာ — Collection နာမည်တွေကို ကြည့်ပြီး Collection တစ်ခုချင်းစီထဲက ကဒ်တွေကို ကြည့်ရန်။
+English — Browse collection names and the cards inside each collection.
+
+<b>8. /cardlist</b>
+မြန်မာ — Bot ထဲရှိ ကဒ်အားလုံးကို တစ်မျက်နှာ ၁၀ ကဒ်စီ Next/Back နဲ့ ကြည့်ရန်။
+English — View all bot cards, 10 per page, using Next/Back.
+
+<b>9. /del [ID] [ID] ...</b>
+မြန်မာ — ကဒ် ID တစ်ခု သို့မဟုတ် အများကြီးကို တစ်ခါတည်း ဖျက်ရန်။ သေချာစစ်ပြီးမှ သုံးပါ။
+English — Permanently delete one or multiple cards. Double-check IDs before using.
+
+<b>10. /add [Name] / [Collection]</b>
+မြန်မာ — ကဒ်ပုံ/ဗီဒီယိုကို Reply လုပ်ပြီး ဒီ Command သုံးကာ ကဒ်အသစ် Add လုပ်ရန်။
+English — Reply to a card photo/video and use this command to add a normal card.
+
+<b>💠 KNFT CARD ADD</b>
+မြန်မာ — KNFT ပုံ/ဗီဒီယိုကို Reply လုပ်ပြီး ဒီပုံစံနဲ့ Add လုပ်ပါ။ ID က နံပါတ် ၁–၄ လုံးနောက်မှာ အင်္ဂလိပ်စာလုံးအသေး s ပါရပါမယ်။ ဥပမာ —
+<code>/add Luffy / One Piece / 123s</code>
+KNFT က ပုံမှန် Drop မဝင်ဘဲ Bot Admin အရောင်းအတွက်သာ ဖြစ်ပါတယ်။
+English — Reply to the KNFT photo/video and use this format. The ID must be 1–4 digits followed by lowercase “s”. Example:
+<code>/add Luffy / One Piece / 123s</code>
+KNFT cards are excluded from normal drops and reserved for Bot Admin sales.
+
+<b>📌 Important</b>
+မြန်မာ — Command တစ်ခုချင်းစီမှာ ပြထားတဲ့ Format အတိုင်းသာ သုံးပါ။ မသေချာရင် ID ကို အရင်စစ်ပါ။
+English — Follow the exact command format. Check card IDs carefully before editing or deleting."""
+    return await _safe_reply_text(update.effective_message, text, parse_mode="HTML")
+
 
 @restricted_command
 async def kcreset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3786,7 +3866,7 @@ async def cad_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def del_card_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.effective_message
-    if not user or user.id != ADMIN_ID:
+    if not user or not await _is_card_admin_user(user.id):
         return
     if not context.args:
         return await _safe_reply_text(msg, "❌ Usage: /del id id id", parse_mode="HTML")
@@ -4779,7 +4859,7 @@ async def inline_query_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
 @restricted_command
 async def cardlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not await _is_card_admin_user(update.effective_user.id):
         return
     await render_cardlist_page(update, context, page=0, owner_id=update.effective_user.id)
 
@@ -7286,7 +7366,7 @@ DOT_COMMANDS = {
     "card": card_detail_cmd, "knft": knft_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
     "kclist": kclist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
-    "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd,
+    "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd, "subadmin": subadmin_cmd,
     "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
     "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
     "k": reveal_spawn_name, "addadmin": addadmin_cmd, "unadmin": unadmin_cmd, "got": got_card_cmd,
@@ -7631,6 +7711,7 @@ def main():
     app.add_handler(CommandHandler("see", see_cmd))
     app.add_handler(CommandHandler("send", send_group_prompt_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("subadmin", subadmin_cmd))
     app.add_handler(CommandHandler("kcreset", kcreset_cmd))
     app.add_handler(CommandHandler("glist", glist_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
