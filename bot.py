@@ -166,7 +166,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "7940553702"))
 # stopped silently before their command handler can send any reply.
 ADMIN_ONLY_COMMANDS = {
     "/giftgp", "/addadmin", "/unadmin", "/unlock", "/lock", "/spw",
-    "/kclist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
+    "/kclist", "/kachilist", "/chlist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
     "/code", "/kac", "/fixcard", "/ttcard",
     "/send", "/seelock", "/glist", "/stats", "/broadcast",
@@ -520,6 +520,7 @@ async def _init_db_once():
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS collection TEXT;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS drop_catches INT NOT NULL DEFAULT 0;")
+            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS source TEXT;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
             await conn.execute("ALTER TABLE active_card_drops ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
         except Exception:
@@ -821,7 +822,7 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/kslot", "/kdic", "/kbet", "/ksell",
         "/edit", "/kfav", "/kgift", "/rngift", "/card", "/collection",
         "/ktop", "/dailytop", "/kredeem", "/kgtop", "/ksearch",
-        "/kclist", "/cardlist", "/seelock", "/see", "/send", "/admin",
+        "/kclist", "/kachilist", "/chlist", "/cardlist", "/seelock", "/see", "/send", "/admin",
         "/kcreset", "/glist", "/stats", "/broadcast", "/kac", "/code",
         "/k", "/addadmin", "/unadmin", "/got", "/add", "/edname",
         "/cll", "/cad", "/unlock", "/lock", "/spw", "/tg", "/stoptg",
@@ -2161,6 +2162,64 @@ async def kclist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await render_kclist_page(update, context, page=0)
 
 @restricted_command
+async def kachilist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Alias for the existing main-admin Kachi user list."""
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+        return
+    return await render_kclist_page(update, context, page=0)
+
+
+async def render_chlist_page(update_or_query, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
+    """Show only IDs of cards imported from Character_Catcher_Logs."""
+    async with db_pool.acquire() as conn:
+        total = int(await conn.fetchval(
+            "SELECT COUNT(*) FROM cards WHERE source = $1",
+            "character_catcher_logs"
+        ) or 0)
+        per_page = 10
+        total_pages = max(1, (total + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        cards = await conn.fetch(
+            """SELECT card_id
+               FROM cards
+               WHERE source = $1
+               ORDER BY card_id ASC
+               LIMIT $2 OFFSET $3""",
+            "character_catcher_logs", per_page, page * per_page
+        )
+
+    lines_out = [
+        "🆔 <b>CHARACTER CATCHER LOGS CARD IDs</b>",
+        f"Page {page + 1}/{total_pages} · Total {total} IDs",
+        ""
+    ]
+    if not cards:
+        lines_out.append("ဒီ Channel ကနေ Add လုပ်ထားတဲ့ Card ID မရှိသေးပါ။")
+    else:
+        for index, card in enumerate(cards, start=page * per_page + 1):
+            lines_out.append(f"<code>{html.escape(str(card['card_id']))}</code>")
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"chlist_{page - 1}", style="primary"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"chlist_{page + 1}", style="primary"))
+    markup = InlineKeyboardMarkup([nav]) if nav else None
+    text = "\n".join(lines_out)
+
+    if isinstance(update_or_query, Update):
+        return await _safe_reply_text(update_or_query.effective_message, text, parse_mode="HTML", reply_markup=markup)
+    return await update_or_query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+@restricted_command
+async def chlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+        return
+    return await render_chlist_page(update, context, page=0)
+
+
+@restricted_command
 async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg_id = update.message.message_id
     if update.effective_user.id != ADMIN_ID:
@@ -2169,7 +2228,8 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = """⚡ Admin Commands
 
 👑 Main Admin Commands:
-1. /kclist - View Kachi users
+1. /kclist or /kachilist - View Kachi users
+1a. /chlist - View Character_Catcher_Logs imported cards (10 per page)
 2. /k [user_id] [amount] - Add/remove Kachi
 3. /kcreset [amount] - Reset all Kachi balances
 4. /addadmin [user_id] - Add Card Admin
@@ -4337,6 +4397,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         owned_in_collection = collection_owned_counts.get(col_name, 0)
         total_in_collection = collection_total_counts.get(col_name, 0)
         content_blocks.append(f"🍀<b>{html.escape(clean_col_name)}</b> ({owned_in_collection}/{total_in_collection})")
+        content_blocks.append("------------------------------")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
@@ -6987,8 +7048,8 @@ Reply to a user's message and use:
                 if exists:
                     return await query.answer("⚠️ ဒီ Card ရှိပြီးသားပါ။", show_alert=True)
                 await conn.execute(
-                    "INSERT INTO cards (card_id, name, type, file_id, rarity, collection, is_locked) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                    card_info["card_id"], card_info["name"], card_info["type"], card_info["file_id"], rarity, selected_collection, is_locked
+                    "INSERT INTO cards (card_id, name, type, file_id, rarity, collection, is_locked, source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    card_info["card_id"], card_info["name"], card_info["type"], card_info["file_id"], rarity, selected_collection, is_locked, "character_catcher_logs"
                 )
                 if user.id != ADMIN_ID:
                     await conn.execute("INSERT INTO card_add_activity (user_id, card_id) VALUES ($1, $2)", user.id, card_info["card_id"])
@@ -7237,6 +7298,17 @@ Reply to a user's message and use:
         await query.answer()
         return
 
+    if data.startswith("chlist_"):
+        if user.id != ADMIN_ID:
+            return await query.answer("❌ Admin only.", show_alert=True)
+        try:
+            page = int(data.replace("chlist_", ""))
+        except (TypeError, ValueError):
+            return await query.answer("Page မမှန်ပါ။", show_alert=True)
+        await render_chlist_page(query, context, page=page)
+        await query.answer()
+        return
+
     if data.startswith("clist_"):
         parts = data.split("_")
         page = int(parts[1])
@@ -7365,7 +7437,7 @@ DOT_COMMANDS = {
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
     "card": card_detail_cmd, "knft": knft_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
-    "kclist": kclist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
+    "kclist": kclist_cmd, "kachilist": kachilist_cmd, "chlist": chlist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
     "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd, "subadmin": subadmin_cmd,
     "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
     "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
@@ -7706,6 +7778,8 @@ def main():
 
     # Admin Commands
     app.add_handler(CommandHandler("kclist", kclist_cmd))
+    app.add_handler(CommandHandler("kachilist", kachilist_cmd))
+    app.add_handler(CommandHandler("chlist", chlist_cmd))
     app.add_handler(CommandHandler("cardlist", cardlist_cmd))
     app.add_handler(CommandHandler("seelock", seelock_cmd))
     app.add_handler(CommandHandler("see", see_cmd))
