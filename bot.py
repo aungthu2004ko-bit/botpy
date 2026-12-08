@@ -166,11 +166,11 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "7940553702"))
 # stopped silently before their command handler can send any reply.
 ADMIN_ONLY_COMMANDS = {
     "/giftgp", "/addadmin", "/unadmin", "/unlock", "/lock", "/spw",
-    "/kclist", "/kachilist", "/chlist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
+    "/kclist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
-    "/code", "/kac", "/fixcard", "/ttcard",
+    "/code", "/kac", "/fixcard", "/ttcard", "/delfw", "/sdelfw",
     "/send", "/seelock", "/glist", "/stats", "/broadcast",
-    "/tg", "/stoptg", "/reset3x", "/got", "/rngift", "/spwg", "/bid",
+    "/tg", "/stoptg", "/reset3x", "/got", "/rngift", "/spwg", "/bid", "/dau",
 }
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -178,7 +178,6 @@ LOG_CHANNEL_ID = os.getenv("LOG_CHANNEL_ID", "@kachilogs")
 CARD_LOG_CHANNEL_ID = "@kachilogs"
 TIGER_DRAGON_CHANNEL_ID = "@kachilogs"
 CHARACTER_CATCHER_LOGS_USERNAME = "character_catcher_logs"
-CHARACTER_CATCHER_IMPORT_LOG_CHANNEL = "@brnyaraa"
 
 # Main Group Link for /klot and /pre restriction
 MAIN_GROUP_LINK = "https://t.me/Kachi_sGroup"
@@ -198,7 +197,7 @@ tg_rounds = {}
 tg_pending_bets = {}
 tg_game_lock = asyncio.Lock()
 pending_card_adds = {}
-pending_cc_channel_adds = {}
+active_fw_delete_admins = set()  # Main admin-only /delfw mode, stopped by /sdelfw.
 pending_kachi_transfers = {}
 pending_card_buys = {}
 pending_favorite_words = {}
@@ -221,6 +220,8 @@ spam_ignores = {}
 # Caching Sets to Avoid Redundant Heavy DB Writes on Every Message
 seen_registered_users = set()
 seen_registered_groups = set()
+daily_active_seen = set()
+daily_active_lock = asyncio.Lock()
 
 # Process updates from different users concurrently, while keeping each user's
 # updates ordered. This protects user-scoped in-memory state from same-user races.
@@ -245,6 +246,13 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
     async def do_process_update(self, update, coroutine):
         user = update.effective_user
         chat = update.effective_chat
+
+        # Count unique daily active users across messages, commands and callbacks.
+        if user is not None and not user.is_bot and db_pool:
+            try:
+                await record_daily_active_user(user.id)
+            except Exception as e:
+                print(f"Daily active user tracking failed: {type(e).__name__}: {e}")
 
         if user is not None:
             owner_key = ("user", user.id)
@@ -286,6 +294,35 @@ class UserSerialUpdateProcessor(BaseUpdateProcessor):
 
 # Database Connection Pool: start small and allow measured concurrency.
 db_pool = None
+
+
+def _myanmar_today():
+    """Return the current calendar date in Myanmar time (UTC+06:30)."""
+    return (datetime.datetime.utcnow() + datetime.timedelta(hours=6, minutes=30)).date()
+
+
+async def record_daily_active_user(user_id: int):
+    """Persist one unique active-user record per user per Myanmar calendar day."""
+    if not db_pool:
+        return
+    activity_date = _myanmar_today()
+    cache_key = (activity_date, int(user_id))
+    if cache_key in daily_active_seen:
+        return
+    async with daily_active_lock:
+        if cache_key in daily_active_seen:
+            return
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO daily_active_users (activity_date, user_id) VALUES ($1, $2) "
+                "ON CONFLICT (activity_date, user_id) DO NOTHING",
+                activity_date, int(user_id)
+            )
+        daily_active_seen.add(cache_key)
+        # Discard old in-memory keys so this cache remains small.
+        if len(daily_active_seen) > 50000:
+            daily_active_seen.clear()
+            daily_active_seen.add(cache_key)
 
 
 def _title_case_words(value: str) -> str:
@@ -487,6 +524,12 @@ async def _init_db_once():
                 until_ts BIGINT NOT NULL,
                 reason TEXT DEFAULT 'Spam'
             );
+            CREATE TABLE IF NOT EXISTS daily_active_users (
+                activity_date DATE NOT NULL,
+                user_id BIGINT NOT NULL,
+                PRIMARY KEY (activity_date, user_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_daily_active_users_date ON daily_active_users(activity_date);
             CREATE INDEX IF NOT EXISTS idx_user_cards_user_id ON user_cards(user_id);
             CREATE INDEX IF NOT EXISTS idx_user_cards_card_id ON user_cards(card_id);
             CREATE INDEX IF NOT EXISTS idx_group_members_chat_user ON group_members(chat_id, user_id);
@@ -520,7 +563,6 @@ async def _init_db_once():
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS collection TEXT;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS drop_catches INT NOT NULL DEFAULT 0;")
-            await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS source TEXT;")
             await conn.execute("ALTER TABLE cards ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
             await conn.execute("ALTER TABLE active_card_drops ADD COLUMN IF NOT EXISTS file_unique_id TEXT;")
         except Exception:
@@ -822,7 +864,7 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/kslot", "/kdic", "/kbet", "/ksell",
         "/edit", "/kfav", "/kgift", "/rngift", "/card", "/collection",
         "/ktop", "/dailytop", "/kredeem", "/kgtop", "/ksearch",
-        "/kclist", "/kachilist", "/chlist", "/cardlist", "/seelock", "/see", "/send", "/admin",
+        "/kclist", "/cardlist", "/seelock", "/see", "/send", "/admin",
         "/kcreset", "/glist", "/stats", "/broadcast", "/kac", "/code",
         "/k", "/addadmin", "/unadmin", "/got", "/add", "/edname",
         "/cll", "/cad", "/unlock", "/lock", "/spw", "/tg", "/stoptg",
@@ -2162,61 +2204,25 @@ async def kclist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await render_kclist_page(update, context, page=0)
 
 @restricted_command
-async def kachilist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Alias for the existing main-admin Kachi user list."""
-    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+async def dau_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show the number of unique users active today (Myanmar time)."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
         return
-    return await render_kclist_page(update, context, page=0)
-
-
-async def render_chlist_page(update_or_query, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
-    """Show only IDs of cards imported from Character_Catcher_Logs."""
+    today = _myanmar_today()
     async with db_pool.acquire() as conn:
-        total = int(await conn.fetchval(
-            "SELECT COUNT(*) FROM cards WHERE source = $1",
-            "character_catcher_logs"
-        ) or 0)
-        per_page = 10
-        total_pages = max(1, (total + per_page - 1) // per_page)
-        page = max(0, min(page, total_pages - 1))
-        cards = await conn.fetch(
-            """SELECT card_id
-               FROM cards
-               WHERE source = $1
-               ORDER BY card_id ASC
-               LIMIT $2 OFFSET $3""",
-            "character_catcher_logs", per_page, page * per_page
+        active_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM daily_active_users WHERE activity_date = $1",
+            today
         )
-
-    lines_out = [
-        "🆔 <b>CHARACTER CATCHER LOGS CARD IDs</b>",
-        f"Page {page + 1}/{total_pages} · Total {total} IDs",
-        ""
-    ]
-    if not cards:
-        lines_out.append("ဒီ Channel ကနေ Add လုပ်ထားတဲ့ Card ID မရှိသေးပါ။")
-    else:
-        for index, card in enumerate(cards, start=page * per_page + 1):
-            lines_out.append(f"<code>{html.escape(str(card['card_id']))}</code>")
-
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton("◀️ Back", callback_data=f"chlist_{page - 1}", style="primary"))
-    if page < total_pages - 1:
-        nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"chlist_{page + 1}", style="primary"))
-    markup = InlineKeyboardMarkup([nav]) if nav else None
-    text = "\n".join(lines_out)
-
-    if isinstance(update_or_query, Update):
-        return await _safe_reply_text(update_or_query.effective_message, text, parse_mode="HTML", reply_markup=markup)
-    return await update_or_query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
-
-
-@restricted_command
-async def chlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or update.effective_user.id != ADMIN_ID:
-        return
-    return await render_chlist_page(update, context, page=0)
+    return await _safe_reply_text(
+        msg,
+        f"📊 <b>Daily Active Users</b>\n\n"
+        f"📅 Date: <code>{today.strftime('%d %b %Y')}</code> (Myanmar Time)\n"
+        f"👥 Active Users: <b>{int(active_count or 0):,}</b>",
+        parse_mode="HTML"
+    )
 
 
 @restricted_command
@@ -2228,8 +2234,8 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = """⚡ Admin Commands
 
 👑 Main Admin Commands:
-1. /kclist or /kachilist - View Kachi users
-1a. /chlist - View Character_Catcher_Logs imported cards (10 per page)
+1. /kclist - View Kachi users
+1a. /dau - View today's Daily Active Users
 2. /k [user_id] [amount] - Add/remove Kachi
 3. /kcreset [amount] - Reset all Kachi balances
 4. /addadmin [user_id] - Add Card Admin
@@ -2240,6 +2246,8 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 9. /lock [card_id/all] - Lock card
 10. /spw [card_id] - Spawn card in current group
 11. /spwg [Group ID/Public Link] [Card ID] - Spawn selected card in a group
+11a. /delfw - Enable forwarded-card deletion mode
+11b. /sdelfw - Stop forwarded-card deletion mode
 12. /bid [Card ID] [Starting Price] [Stop Time] - Start auction in @beyondpoe
 13. /get [Amount] - Place auction bid
 14. /giftcode [Card ID] [User Limit] - Create card gift code
@@ -3676,133 +3684,6 @@ async def import_forwarded_card_log(update: Update, context: ContextTypes.DEFAUL
 
 
 @restricted_command
-async def import_character_catcher_forward(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Prepare a forwarded Character Catcher Logs card for admin rarity selection."""
-    msg = update.effective_message
-    user = update.effective_user
-    if not msg or not user or msg.chat.type != "private" or user.id != ADMIN_ID:
-        return
-
-    origin = getattr(msg, "forward_origin", None)
-    origin_chat = getattr(origin, "chat", None) if origin else None
-    legacy_chat = getattr(msg, "forward_from_chat", None)
-    username = (getattr(origin_chat, "username", None) or getattr(legacy_chat, "username", None) or "").lower()
-    if username != CHARACTER_CATCHER_LOGS_USERNAME:
-        return
-
-    if not (msg.photo or msg.video):
-        return await _safe_reply_text(msg, "❌ Forward ထဲမှာ Card ပုံ/ဗီဒီယို မပါပါ။")
-
-    caption = (msg.caption or "").strip()
-    # Character Catcher Logs may describe an event/name/image update in one
-    # sentence, or use a dedicated "Character Name:" / "New Name:" field.
-    # Extract only the name value, never From/To/Rarity/Collection/admin text.
-    caption_lines = [re.sub(r"<[^>]+>", "", line).strip() for line in caption.splitlines()]
-    card_name = None
-
-    # Prefer explicit name fields. "New Name" takes precedence over old names.
-    explicit_patterns = [
-        r"(?:^|\b)New\s+Name\s*:\s*(.+?)\s*$",
-        r"(?:^|\b)Character\s+Name\s*:\s*(.+?)\s*$",
-        r"(?:^|\b)Character\s*:\s*(.+?)\s*$",
-    ]
-    for pattern in explicit_patterns:
-        for line in caption_lines:
-            match = re.search(pattern, line, re.I)
-            if match:
-                card_name = match.group(1).strip()
-                break
-        if card_name:
-            break
-
-    # Logs such as "Amir... changed event for Character Isagi Yoichi"
-    # and "Amir... updated image for Character Isagi Yoichi".
-    if not card_name:
-        action_patterns = [
-            r"\b(?:changed\s+event\s+for|updated\s+image\s+for|added\s+new)\s+Character\s+(.+?)\s*$",
-            r"\bCharacter\s+(.+?)\s*$",
-        ]
-        for pattern in action_patterns:
-            for line in caption_lines:
-                match = re.search(pattern, line, re.I)
-                if match:
-                    candidate = match.group(1).strip()
-                    # Reject generic labels or audit fields accidentally matched.
-                    if not re.match(r"^(?:Name|Rarity|Collection|Anime|From|To)\b", candidate, re.I):
-                        card_name = candidate
-                        break
-            if card_name:
-                break
-
-    # Some logs put the value on the line immediately after the field label.
-    if not card_name:
-        for index, line in enumerate(caption_lines):
-            if re.match(r"^(?:New\s+Name|Character\s+Name)\s*:?\s*$", line, re.I):
-                if index + 1 < len(caption_lines):
-                    card_name = caption_lines[index + 1].strip()
-                    break
-
-    if card_name:
-        # Remove trailing audit text if it was included on the same line.
-        card_name = re.split(
-            r"\s+(?:From|To|RARITY|Rarity|Collection|Anime)\s*:",
-            card_name, maxsplit=1, flags=re.I
-        )[0].strip()
-        card_name = re.sub(r"\s+", " ", card_name).strip(" .:-")
-        # Title-case each space-separated word, preserving non-letter tags/emojis.
-        card_name = " ".join(word[:1].upper() + word[1:].lower() for word in card_name.split())
-    if not card_name:
-        return await _safe_reply_text(msg, "❌ Forward caption ထဲက Character Name ကို မဖတ်နိုင်ပါ။")
-
-    # Keep a trailing event tag such as [🏖], but remove punctuation noise.
-    card_name = re.sub(r"\s+", " ", card_name).strip(" .:-")
-    card_name = " ".join(word[:1].upper() + word[1:].lower() for word in card_name.split(" "))
-    if not card_name:
-        return await _safe_reply_text(msg, "❌ Character Name မတွေ့ပါ။")
-
-    file_id = msg.photo[-1].file_id if msg.photo else msg.video.file_id
-    c_type = "photo" if msg.photo else "video"
-    async with db_pool.acquire() as conn:
-        duplicate = await conn.fetchrow("SELECT card_id, name FROM cards WHERE file_id = $1", file_id)
-    if duplicate:
-        return await _safe_reply_text(msg, f"⚠️ ဒီ media က ရှိပြီးသား Card ဖြစ်ပါတယ်: {duplicate['name']} (ID: {duplicate['card_id']})")
-
-    async with db_pool.acquire() as conn:
-        while True:
-            card_id = str(random.randint(1000, 9999))
-            exists = await conn.fetchrow("SELECT card_id FROM cards WHERE card_id = $1", card_id)
-            if not exists:
-                break
-
-    pending_cc_channel_adds[user.id] = {"card_id": card_id, "name": card_name, "type": c_type, "file_id": file_id}
-    # Keep forwarded Character Catcher imports across process restarts too.
-    async with db_pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO card_add_sessions (user_id, session_type, payload, created_at)
-               VALUES ($1, 'character_catcher', $2, NOW())
-               ON CONFLICT (user_id) DO UPDATE SET
-                   session_type = EXCLUDED.session_type,
-                   payload = EXCLUDED.payload,
-                   created_at = NOW()""",
-            user.id, json.dumps(pending_cc_channel_adds[user.id], ensure_ascii=False)
-        )
-    rarities = [
-        [InlineKeyboardButton("🪞 Supreme", callback_data=f"ccrarity_{user.id}_Beyond", style="primary")],
-        [InlineKeyboardButton("⚡ Crossverse", callback_data=f"ccrarity_{user.id}_Raiden", style="primary")],
-        [InlineKeyboardButton("⚜️ Divine", callback_data=f"ccrarity_{user.id}_Yugen", style="primary")],
-        [InlineKeyboardButton("💮 Mystical", callback_data=f"ccrarity_{user.id}_Shinsei", style="primary"), InlineKeyboardButton("🟡 Legendary", callback_data=f"ccrarity_{user.id}_Kiwami", style="primary")],
-        [InlineKeyboardButton("🟠 Rare", callback_data=f"ccrarity_{user.id}_Kami", style="primary"), InlineKeyboardButton("🟣 Uncommon", callback_data=f"ccrarity_{user.id}_Hoshi", style="primary")],
-        [InlineKeyboardButton("🔵 Common", callback_data=f"ccrarity_{user.id}_Ten", style="primary")]
-    ]
-    if c_type == "video":
-        rarities = [[InlineKeyboardButton("✨ Cataphract (Video Only)", callback_data=f"ccrarity_{user.id}_Kryora", style="primary")]] + rarities
-    await _safe_reply_text(msg, 
-        f"🎴 Forward Card Ready\n\n🆔 ID: <code>{card_id}</code>\n🏷 Name: {html.escape(card_name)}\n\nRarity ရွေးပါ:",
-        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rarities)
-    )
-
-
-@restricted_command
 async def ttcard_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     msg = update.effective_message
@@ -3920,6 +3801,107 @@ async def cad_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🌟 {get_rarity_display(card['rarity'])}\n📦 ယူပြီး: {used + amount}/5",
             parse_mode="HTML"
         )
+
+
+@restricted_command
+async def delfw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    active_fw_delete_admins.add(user.id)
+    return await _safe_reply_text(
+        msg,
+        "🗑️ <b>Forward Card Delete Mode ဖွင့်ပြီးပါပြီ။</b>\n\n"
+        "ဖျက်ချင်တဲ့ Card ပုံ/ဗီဒီယိုကို ID ပါတဲ့ Caption နဲ့ Bot DM ကို Forward ပို့ပါ။\n"
+        "Bot က ID ကိုရှာပြီး အဲဒီ Card ကို Database နဲ့ User Collection တွေထဲကပါ ဖျက်ပေးမယ်။\n\n"
+        "ရပ်ရန်: /sdelfw",
+        parse_mode="HTML"
+    )
+
+
+@restricted_command
+async def sdelfw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    active_fw_delete_admins.discard(user.id)
+    return await _safe_reply_text(msg, "✅ Forward Card Delete Mode ပိတ်ပြီးပါပြီ။", parse_mode="HTML")
+
+
+async def delfw_forward_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Delete a card by ID when the main admin forwards its card media in DM."""
+    msg = update.effective_message
+    user = update.effective_user
+    if not msg or not user or msg.chat.type != "private" or user.id != ADMIN_ID:
+        return
+    if user.id not in active_fw_delete_admins:
+        return
+
+    is_forwarded = bool(
+        getattr(msg, "forward_date", None)
+        or getattr(msg, "forward_from", None)
+        or getattr(msg, "forward_from_chat", None)
+        or getattr(msg, "forward_sender_name", None)
+        or getattr(msg, "forward_origin", None)
+    )
+    if not is_forwarded:
+        return
+
+    caption = (msg.caption or "").strip()
+    plain_caption = html.unescape(re.sub(r"<[^>]+>", " ", caption))
+    match = re.search(
+        r"(?:\bCard\s*)?\bID\s*[:：]\s*`?([0-9]+[A-Za-z]?)`?\b",
+        plain_caption,
+        flags=re.IGNORECASE
+    )
+    if not match:
+        await _safe_reply_text(
+            msg,
+            "❌ Forward ထဲက Card ID ကို မတွေ့ပါ။ ID ပါတဲ့ Card ပုံ/ဗီဒီယိုကို Forward ပို့ပါ။"
+        )
+        raise ApplicationHandlerStop
+
+    card_id = match.group(1)
+    deleted_name = None
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            card = await conn.fetchrow(
+                "SELECT card_id, name FROM cards WHERE card_id = $1 FOR UPDATE",
+                card_id
+            )
+            if card:
+                cid = str(card["card_id"])
+                deleted_name = str(card["name"] or "Unknown")
+                await conn.execute("DELETE FROM user_cards WHERE card_id = $1", cid)
+                await conn.execute("DELETE FROM user_favorite_cards WHERE card_id = $1", cid)
+                await conn.execute("DELETE FROM user_favorite_words WHERE card_id = $1", cid)
+                await conn.execute("UPDATE users SET selected_card_id = NULL WHERE selected_card_id = $1", cid)
+                await conn.execute("DELETE FROM gift_claims WHERE card_id = $1", cid)
+                await conn.execute("DELETE FROM active_card_drops WHERE card_id = $1", cid)
+                await conn.execute("DELETE FROM cards WHERE card_id = $1", cid)
+
+    if deleted_name is None:
+        await _safe_reply_text(
+            msg,
+            f"⚠️ Card ID <code>{html.escape(card_id)}</code> ကို Database ထဲမှာ မတွေ့ပါ။",
+            parse_mode="HTML"
+        )
+    else:
+        for drop_id, drop in list(active_card_drops.items()):
+            if str((drop.get("card") or {}).get("card_id") or "") == card_id:
+                active_card_drops.pop(drop_id, None)
+                card_drop_locks.pop(drop_id, None)
+        await _safe_reply_text(
+            msg,
+            "✅ <b>Card ဖျက်ပြီးပါပြီ။</b>\n"
+            f"🆔 ID: <code>{html.escape(card_id)}</code>\n"
+            f"🎴 Name: {html.escape(deleted_name)}\n\n"
+            "User Collection / Favorite / Active Drop တွေထဲကပါ ဖယ်ရှားပြီးပါပြီ။",
+            parse_mode="HTML"
+        )
+    raise ApplicationHandlerStop
 
 
 @restricted_command
@@ -4330,7 +4312,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
             target_id
         )
 
-    per_page = 10
+    per_page = 6
     total_cards = len(user_card_rows)
     total_pages = (total_cards + per_page - 1) // per_page if total_cards > 0 else 1
     page = max(0, min(page, total_pages - 1))
@@ -4397,7 +4379,6 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         owned_in_collection = collection_owned_counts.get(col_name, 0)
         total_in_collection = collection_total_counts.get(col_name, 0)
         content_blocks.append(f"🍀<b>{html.escape(clean_col_name)}</b> ({owned_in_collection}/{total_in_collection})")
-        content_blocks.append("------------------------------")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
@@ -5855,32 +5836,7 @@ Status: Successful ✅
             except Exception:
                 pass
 
-            invite_link = "N/A"
-            try:
-                chat_obj = await context.bot.get_chat(chat_id)
-                if chat_obj.invite_link:
-                    invite_link = chat_obj.invite_link
-                elif chat_obj.username:
-                    invite_link = f"https://t.me/{chat_obj.username}"
-                else:
-                    invite_link = await context.bot.export_chat_invite_link(chat_id)
-            except Exception:
-                pass
-
-            username_str = f"@{user.username}" if user.username else "None"
-            log_text = f"""🚨 Spam Detected!
-
-👤 Spam Name: {get_mention(user.id, user.first_name)}
-🏷 Username: {username_str}
-🆔 User ID: <code>{user.id}</code>
-🏰 Group Name: {chat.title or 'Group'}
-🔗 Group Link: {invite_link}"""
-
-            try:
-                asyncio.create_task(context.bot.send_message(ADMIN_ID, log_text, parse_mode="HTML", disable_web_page_preview=True))
-            except Exception:
-                pass
-
+            # Spam notification is kept in the group; no private spam log is sent to the admin.
             return
 
         try:
@@ -7018,67 +6974,6 @@ Reply to a user's message and use:
         await query.answer()
         return
 
-    if data.startswith("ccrarity_"):
-        _, allowed_uid_text, rarity = data.split("_", 2)
-        if user.id != int(allowed_uid_text):
-            return await query.answer("❌ Not for you.", show_alert=True)
-        card_info = None
-        async with db_pool.acquire() as conn:
-            row = await conn.fetchrow(
-                "SELECT session_type, payload FROM card_add_sessions WHERE user_id = $1",
-                user.id
-            )
-            if row and row["session_type"] == "character_catcher":
-                try:
-                    card_info = json.loads(row["payload"])
-                except (TypeError, json.JSONDecodeError):
-                    card_info = None
-                if card_info:
-                    await conn.execute("DELETE FROM card_add_sessions WHERE user_id = $1", user.id)
-        pending_cc_channel_adds.pop(user.id, None)
-        if not card_info:
-            return await query.answer("❌ Card addition session expired. Please forward the card again.", show_alert=True)
-        selected_collection = None
-        if (card_info["type"] == "video" and rarity != "Kryora") or (card_info["type"] != "video" and rarity == "Kryora"):
-            return await query.answer("❌ Cataphract သည် Video Card သီးသန့်ဖြစ်ပါတယ်။", show_alert=True)
-        is_locked = rarity == "Beyond"
-        async with db_pool.acquire() as conn:
-            async with conn.transaction():
-                exists = await conn.fetchrow("SELECT card_id FROM cards WHERE card_id = $1 OR file_id = $2", card_info["card_id"], card_info["file_id"])
-                if exists:
-                    return await query.answer("⚠️ ဒီ Card ရှိပြီးသားပါ။", show_alert=True)
-                await conn.execute(
-                    "INSERT INTO cards (card_id, name, type, file_id, rarity, collection, is_locked, source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                    card_info["card_id"], card_info["name"], card_info["type"], card_info["file_id"], rarity, selected_collection, is_locked, "character_catcher_logs"
-                )
-                if user.id != ADMIN_ID:
-                    await conn.execute("INSERT INTO card_add_activity (user_id, card_id) VALUES ($1, $2)", user.id, card_info["card_id"])
-        display_rarity = get_rarity_display(rarity)
-        log_caption = (
-            f"New card added successfully\n\n❀ Card Name : {html.escape(card_info['name'])}\n"
-            f"     ❝  ID : {card_info['card_id']}\n❀ Type : {card_info['type'].capitalize()}\n"
-            f"🌟 Rarity : {display_rarity}\n📚 Collection : {selected_collection}\n"
-            f"👤 Added By : {get_mention(user.id, user.first_name)}"
-        )
-        try:
-            if card_info["type"] == "photo":
-                await context.bot.send_photo(chat_id=CHARACTER_CATCHER_IMPORT_LOG_CHANNEL, photo=card_info["file_id"], caption=log_caption, parse_mode="HTML")
-            else:
-                await context.bot.send_video(chat_id=CHARACTER_CATCHER_IMPORT_LOG_CHANNEL, video=card_info["file_id"], caption=log_caption, parse_mode="HTML")
-        except Exception as exc:
-            print(f"Character Catcher card log send failed: {type(exc).__name__}: {exc}")
-        try:
-            await query.message.edit_text(
-                f"✅ Card added successfully!\n\n🆔 Card ID: <code>{card_info['card_id']}</code>\n"
-                f"🎴 Name: {html.escape(card_info['name'])}\n🌟 Rarity: {display_rarity}\n📚 Collection: {selected_collection}",
-                parse_mode="HTML"
-            )
-        except Exception:
-            pass
-        await query.answer("✅ Card added successfully!")
-        return
-
-
     if data.startswith("addrarity_"):
         _, allowed_uid_text, rarity = data.split("_", 2)
         allowed_uid = int(allowed_uid_text)
@@ -7298,17 +7193,6 @@ Reply to a user's message and use:
         await query.answer()
         return
 
-    if data.startswith("chlist_"):
-        if user.id != ADMIN_ID:
-            return await query.answer("❌ Admin only.", show_alert=True)
-        try:
-            page = int(data.replace("chlist_", ""))
-        except (TypeError, ValueError):
-            return await query.answer("Page မမှန်ပါ။", show_alert=True)
-        await render_chlist_page(query, context, page=page)
-        await query.answer()
-        return
-
     if data.startswith("clist_"):
         parts = data.split("_")
         page = int(parts[1])
@@ -7437,14 +7321,14 @@ DOT_COMMANDS = {
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
     "card": card_detail_cmd, "knft": knft_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
-    "kclist": kclist_cmd, "kachilist": kachilist_cmd, "chlist": chlist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
+    "kclist": kclist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
     "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd, "subadmin": subadmin_cmd,
     "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
     "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
     "k": reveal_spawn_name, "addadmin": addadmin_cmd, "unadmin": unadmin_cmd, "got": got_card_cmd,
     "add": add_card_cmd, "edname": edname_cmd, "cll": cll_cmd, "ncll": ncll_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
     "lock": lock_card_cmd, "spw": spw_cmd, "tg": tg_start_cmd,
-    "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
+    "stoptg": tg_stop_cmd, "del": del_card_cmd, "delfw": delfw_cmd, "sdelfw": sdelfw_cmd, "check": check_user_cmd,
     "reset3x": reset3x_cmd, "fixcard": ttcard_cmd, "ttcard": ttcard_cmd,
     "mute": mute_cmd, "ban": ban_cmd, "nban": nban_cmd, "nunban": nunban_cmd, "nmute": nmute_cmd, "numute": numute_cmd, "umute": umute_cmd, "unban": unban_cmd,
 }
@@ -7778,13 +7662,12 @@ def main():
 
     # Admin Commands
     app.add_handler(CommandHandler("kclist", kclist_cmd))
-    app.add_handler(CommandHandler("kachilist", kachilist_cmd))
-    app.add_handler(CommandHandler("chlist", chlist_cmd))
     app.add_handler(CommandHandler("cardlist", cardlist_cmd))
     app.add_handler(CommandHandler("seelock", seelock_cmd))
     app.add_handler(CommandHandler("see", see_cmd))
     app.add_handler(CommandHandler("send", send_group_prompt_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
+    app.add_handler(CommandHandler("dau", dau_cmd))
     app.add_handler(CommandHandler("subadmin", subadmin_cmd))
     app.add_handler(CommandHandler("kcreset", kcreset_cmd))
     app.add_handler(CommandHandler("glist", glist_cmd))
@@ -7811,6 +7694,8 @@ def main():
     app.add_handler(CommandHandler("tg", tg_start_cmd))
     app.add_handler(CommandHandler("stoptg", tg_stop_cmd))
     app.add_handler(CommandHandler("del", del_card_cmd))
+    app.add_handler(CommandHandler("delfw", delfw_cmd))
+    app.add_handler(CommandHandler("sdelfw", sdelfw_cmd))
     app.add_handler(CommandHandler("check", check_user_cmd))
     app.add_handler(CommandHandler("reset3x", reset3x_cmd))
     app.add_handler(CommandHandler("fixcard", ttcard_cmd))
@@ -7828,8 +7713,8 @@ def main():
 
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(InlineQueryHandler(inline_query_handler))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), delfw_forward_handler), group=-4)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), reveal_forwarded_spawn_in_dm), group=-3)
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), import_character_catcher_forward), group=1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), import_forwarded_card_log), group=1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND), tg_bet_amount_handler), group=-1)
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND) & filters.Regex(r"^\.[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\s|$)"), dot_command_router), group=0)
