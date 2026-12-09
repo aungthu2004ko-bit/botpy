@@ -4591,7 +4591,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         owned_in_collection = collection_owned_counts.get(col_name, 0)
         total_in_collection = collection_total_counts.get(col_name, 0)
         content_blocks.append(f"🍀<b>{html.escape(clean_col_name)}</b> ({owned_in_collection}/{total_in_collection})")
-        content_blocks.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        content_blocks.append("---------")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
