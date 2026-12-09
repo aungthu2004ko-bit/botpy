@@ -165,12 +165,12 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "7940553702"))
 # Commands reserved for the single main bot admin. Unauthorized users are
 # stopped silently before their command handler can send any reply.
 ADMIN_ONLY_COMMANDS = {
-    "/giftgp", "/addadmin", "/unadmin", "/unlock", "/lock", "/spw",
-    "/kclist", "/admin", "/kcreset", "/mute", "/ban", "/nban",
+    "/giftgp", "/addadmin", "/unadmin", "/spw",
+    "/admin", "/kcreset", "/mute", "/ban", "/nban",
     "/nunban", "/nmute", "/numute", "/umute", "/unban", "/check",
-    "/code", "/kac", "/fixcard", "/ttcard", "/delfw", "/sdelfw",
-    "/send", "/seelock", "/glist", "/stats", "/broadcast",
-    "/tg", "/stoptg", "/reset3x", "/got", "/rngift", "/spwg", "/bid", "/dau",
+    "/code", "/kac", "/send", "/seelock", "/glist", "/stats",
+    "/broadcast", "/tg", "/stoptg", "/got", "/rngift", "/spwg",
+    "/bid", "/dau", "/de", "/tranharem",
 }
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -864,11 +864,11 @@ async def spam_command_gate(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/kslot", "/kdic", "/kbet", "/ksell",
         "/edit", "/kfav", "/kgift", "/rngift", "/card", "/collection",
         "/ktop", "/dailytop", "/kredeem", "/kgtop", "/ksearch",
-        "/kclist", "/cardlist", "/seelock", "/see", "/send", "/admin",
+        "/cardlist", "/seelock", "/see", "/send", "/admin",
         "/kcreset", "/glist", "/stats", "/broadcast", "/kac", "/code",
         "/k", "/addadmin", "/unadmin", "/got", "/add", "/edname",
-        "/cll", "/cad", "/unlock", "/lock", "/spw", "/tg", "/stoptg",
-        "/del", "/check", "/reset3x", "/fixcard", "/ttcard", "/mute",
+        "/cll", "/cad", "/spw", "/tg", "/stoptg",
+        "/del", "/check", "/de", "/tranharem", "/mute",
         "/ban", "/nban", "/nunban", "/nmute", "/numute", "/umute", "/unban",
     }
     if command not in kachi_commands:
@@ -1305,18 +1305,20 @@ async def pre_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     r_display = get_rarity_display(r)
     col_name = card.get('collection') or "N/A"
 
-    if r == 'Yugen':
-        coin_value = "18000-28000"
-    elif r == 'Shinsei':
-        coin_value = "9000-15000"
-    elif r == 'Kiwami':
-        coin_value = "5000-7300"
-    elif r == 'Kami':
-        coin_value = "4500-5700"
-    elif r == 'Hoshi':
-        coin_value = "1800-2800"
-    else:
-        coin_value = "1000-2500"
+    # Match the User Sell Price table displayed by /card exactly.
+    user_sell_prices = {
+        "Beyond": "15,000-25,000",
+        "Kryora": "8,000-16,000",
+        "Raiden": "3,000-5,000",
+        "Monster": "2,500-4,000",
+        "Yugen": "800-1,500",
+        "Shinsei": "500-750",
+        "Kiwami": "300-450",
+        "Kami": "200-300",
+        "Hoshi": "150-200",
+        "Ten": "100-150",
+    }
+    coin_value = user_sell_prices.get(r, "Not Sellable" if r == "KNFT" else "N/A")
 
     caption_text = f"""🎗 Congratulations , {get_mention(user.id, display_name)} You Got A New Character in Pre 
 
@@ -1811,10 +1813,9 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if pending_id is not None:
                         drop = await conn.fetchrow(
                             """SELECT * FROM active_card_drops
-                               WHERE chat_id=$1 AND message_id=$2 AND ended=FALSE
-                                 AND winner_id IS NULL AND expires_at>$3
+                               WHERE chat_id=$1 AND message_id=$2
                                FOR UPDATE""",
-                            chat.id, pending_id, now
+                            chat.id, pending_id
                         )
                     if not drop:
                         rows = await conn.fetch(
@@ -1921,7 +1922,7 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         parse_mode='HTML'
                     )
                 if drop['ended'] or float(drop['expires_at']) <= now:
-                    return
+                    return await _safe_reply_text(msg, "⌛ ဒီကဒ်ရဲ့ Catch Time ပြည့်သွားပါပြီ။ နောက်ကဒ်ကို စောင့်ပေးပါ။")
 
                 if not matches_character_answer(drop['card_name'], requested):
                     return await _safe_reply_text(msg, "❌ Wrong character name. Try again!")
@@ -2234,55 +2235,50 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = """⚡ Admin Commands
 
 👑 Main Admin Commands:
-1. /kclist - View Kachi users
-1a. /dau - View today's Daily Active Users
-2. /k [user_id] [amount] - Add/remove Kachi
-3. /kcreset [amount] - Reset all Kachi balances
-4. /addadmin [user_id] - Add Card Admin
-5. /unadmin [user_id] - Remove Card Admin
-6. /got [card_id] - Get a card
-7. /add - Add card (reply to media)
-8. /unlock [card_id/all] - Unlock card
-9. /lock [card_id/all] - Lock card
-10. /spw [card_id] - Spawn card in current group
-11. /spwg [Group ID/Public Link] [Card ID] - Spawn selected card in a group
-11a. /delfw - Enable forwarded-card deletion mode
-11b. /sdelfw - Stop forwarded-card deletion mode
-12. /bid [Card ID] [Starting Price] [Stop Time] - Start auction in @beyondpoe
-13. /get [Amount] - Place auction bid
-14. /giftcode [Card ID] [User Limit] - Create card gift code
-15. /giftcode [CODE] - Claim card gift code
-16. /giftgp [Group Link] - Create group gift
-17. /rngift - Random group gift tool
-18. /del [Card ID/Name] - Delete card
-19. /cardlist - View all cards
-20. /seelock - View card lock status
-21. /glist - View groups
-22. /stats - View bot statistics
-23. /broadcast - Broadcast message
-24. /check [user_id] - Check user profile
-25. /send - Send message to groups
-26. /kac [user_id] [amount] - Manage Kachi
-27. /code [Amount] [Code] [User Limit] - Create Kachi redeem code
-28. /edname [Card ID] - Edit card name
-29. /cll [Card ID ...] - Remove card collection
-30. /ncll - Browse collections
-31. /cad [Card ID] [1x/2x] - Add card copies
-32. /see - Browse cards by rarity
-33. /collection - View collections
-34. /mute [ID] [Time] [Reason] - Mute user
-35. /umute [ID] - Unmute user
-36. /ban [ID] [Reason] - Ban user
-37. /unban [ID] - Unban user
-38. /nban - Ban by replying to a message
-39. /nunban [ID] - Remove name-based ban
-40. /nmute [ID] [Time] - Name-based mute
-41. /numute [ID] - Remove name-based mute
-42. /tg - Start Tiger Dragon game
-43. /stoptg - Stop Tiger Dragon game
-44. /reset3x - Reset card add limit
-45. /fixcard [Card ID] - Repair card data
-46. /ttcard [Card ID] - Card data repair alias
+1. /dau - View today's Daily Active Users
+2. /de [user_id] [card_id ...] - Remove selected cards from a user's harem
+3. /de [user_id] harem - Remove the user's entire harem
+4. /tranharem [user_id] give [user_id] - Transfer an entire harem
+5. /k [user_id] [amount] - Add/remove Kachi
+6. /kcreset [amount] - Reset all Kachi balances
+7. /addadmin [user_id] - Add Card Admin
+8. /unadmin [user_id] - Remove Card Admin
+9. /got [card_id] - Get a card
+10. /add - Add card (reply to media)
+11. /spw [card_id] - Spawn card in current group
+12. /spwg [Group ID] [Card ID] - Spawn selected card in a group
+13. /bid [Card ID] [Starting Price] [Stop Time] - Start auction in @beyondpoe
+14. /get [Amount] - Place auction bid
+15. /giftcode [Card ID] [User Limit] - Create card gift code
+16. /giftcode [CODE] - Claim card gift code
+17. /giftgp [Group Link] - Create group gift
+18. /rngift - Random group gift tool
+19. /del [Card ID/Name] - Delete card
+20. /cardlist - View all cards
+21. /seelock - View card lock status
+22. /glist - View groups
+23. /stats - View bot statistics
+24. /broadcast - Broadcast message
+25. /check [user_id] - Check user profile
+26. /send - Send message to groups
+27. /kac [user_id] [amount] - Manage Kachi
+28. /code [Amount] [Code] [User Limit] - Create Kachi redeem code
+29. /edname [Card ID] - Edit card name
+30. /cll [Card ID ...] - Remove card collection
+31. /ncll - Browse collections
+32. /cad [Card ID] [1x/2x] - Add card copies
+33. /see - Browse cards by rarity
+34. /collection - View collections
+35. /mute [ID] [Time] [Reason] - Mute user
+36. /umute [ID] - Unmute user
+37. /ban [ID] [Reason] - Ban user
+38. /unban [ID] - Unban user
+39. /nban - Ban by replying to a message
+40. /nunban [ID] - Remove name-based ban
+41. /nmute [ID] [Time] - Name-based mute
+42. /numute [ID] - Remove name-based mute
+43. /tg - Start Tiger Dragon game
+44. /stoptg - Stop Tiger Dragon game
 
 Card Admin tools may also include /edname, /cll, /ncll, /cad, /see and /collection."""
 
@@ -2500,7 +2496,7 @@ async def nunban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             target.id, target.full_name or "User"
         )
     await _safe_reply_text(
-        msg, f"🔓 Unbanned User from Bot\n\n👤 User ID: <code>{target.id}</code>",
+        msg, f"?? Unbanned User from Bot\n\n👤 User ID: <code>{target.id}</code>",
         parse_mode="HTML"
     )
 
@@ -3221,21 +3217,229 @@ async def tdc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @restricted_command
 async def reveal_spawn_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
+    user = update.effective_user
     replied = msg.reply_to_message if msg else None
-    if not replied or replied.message_id not in active_card_drops:
-        return await _safe_reply_text(msg, "Reply to an active spawned card with .k or /k to reveal its name.")
-    drop = active_card_drops[replied.message_id]
-    if time.time() >= drop['expires_at']:
-        return await _safe_reply_text(msg, '⌛ ဒီကဒ်ရဲ့အချိန်ကုန်သွားပါပြီ။')
-    # Keep revealing the name after another user has claimed it, so late guessers
-    # can submit the name and receive the winner mention from /mm.
-    pending_catch_targets[(msg.chat_id, update.effective_user.id)] = replied.message_id
-    claim_command = f"/mm {drop['card']['name']}"
-    display_command = f"/mm {_plain_text(html.escape(drop['card']['name']))}"
-    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("📋 Copy Name", copy_text=CopyTextButton(text=claim_command), style="success")]])
-    return await _safe_reply_text(msg, 
-        f"Use This - {display_command}",
-        parse_mode='HTML', reply_markup=keyboard
+    if not replied or not user:
+        return await _safe_reply_text(msg, "Reply to the dropped card with .k or /k to reveal its name.")
+
+    drop = active_card_drops.get(replied.message_id)
+    if not drop or drop.get("chat_id") != msg.chat_id:
+        # Recover the spawn record from PostgreSQL, including recently claimed/expired
+        # drops, so a local-memory miss does not produce a false "no active spawn".
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT chat_id, message_id, card_id, card_name AS name,
+                          card_type AS type, file_id, rarity, collection,
+                          expires_at, winner_id, winner_name, ended
+                   FROM active_card_drops
+                   WHERE chat_id=$1 AND message_id=$2
+                   LIMIT 1""",
+                msg.chat_id, replied.message_id
+            )
+        if row:
+            drop = {
+                "chat_id": row["chat_id"],
+                "card": {
+                    "card_id": row["card_id"], "name": row["name"],
+                    "type": row["type"], "file_id": row["file_id"],
+                    "rarity": row["rarity"], "collection": row["collection"],
+                },
+                "expires_at": float(row["expires_at"] or 0),
+                "winner_id": row["winner_id"], "winner_name": row["winner_name"],
+                "ended": bool(row["ended"]),
+            }
+
+    if not drop or drop.get("chat_id") != msg.chat_id:
+        return await _safe_reply_text(
+            msg,
+            "❌ ဒီ Message နဲ့ ကိုက်ညီတဲ့ Card Spawn မှတ်တမ်းကို မတွေ့ပါ။ မူရင်းကျလာတဲ့ Card ကို Reply ပြန်ပေးပါ။"
+        )
+
+    card = drop.get("card") or {}
+    name = str(card.get("name") or "").strip()
+    if not name:
+        return await _safe_reply_text(msg, "❌ ဒီ Card ရဲ့ Name ကို Database မှာ မတွေ့ပါ။")
+
+    is_active = (
+        not drop.get("ended")
+        and not drop.get("winner_id")
+        and time.time() < float(drop.get("expires_at") or 0)
+    )
+    if is_active:
+        pending_catch_targets[(msg.chat_id, user.id)] = replied.message_id
+        claim_command = f"/mm {name}"
+        display_command = f"/mm {_plain_text(html.escape(name))}"
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton("📋 Copy Name", copy_text=CopyTextButton(text=claim_command), style="success")
+        ]])
+        return await _safe_reply_text(
+            msg, f"Use This - {display_command}",
+            parse_mode="HTML", reply_markup=keyboard
+        )
+
+    status = (
+        f"ဒီကဒ်ကို {get_mention(drop['winner_id'], drop.get('winner_name') or 'User')} က ဖမ်းပြီးပါပြီ။"
+        if drop.get("winner_id") else "ဒီကဒ်ရဲ့ ဖမ်းယူချိန် ပြည့်သွားပါပြီ။"
+    )
+    return await _safe_reply_text(
+        msg,
+        f"🎴 Card Name: <b>{html.escape(name)}</b>\n🆔 ID: <code>{html.escape(str(card.get('card_id') or ''))}</code>\n\n⌛ {status}",
+        parse_mode="HTML"
+    )
+
+
+
+@restricted_command
+async def de_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Main-admin command to remove selected card IDs or an entire harem."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    if len(context.args) < 2:
+        return await _safe_reply_text(
+            msg,
+            "အသုံးပြုပုံ:\n/de [user_id] [card_id] [card_id ...]\n/de [user_id] harem"
+        )
+    try:
+        target_id = int(context.args[0])
+    except (TypeError, ValueError):
+        return await _safe_reply_text(msg, "❌ User ID မှန်ကန်စွာ ထည့်ပါ။")
+
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            if len(context.args) == 2 and context.args[1].lower() == "harem":
+                rows = await conn.fetch(
+                    "SELECT card_id, amount FROM user_cards WHERE user_id=$1 AND amount>0 FOR UPDATE",
+                    target_id
+                )
+                if not rows:
+                    return await _safe_reply_text(msg, "ဒီ User မှာ Harem မရှိပါ။")
+                unique_count = len(rows)
+                copy_count = sum(int(row["amount"] or 0) for row in rows)
+                await conn.execute("DELETE FROM user_cards WHERE user_id=$1", target_id)
+                await conn.execute("DELETE FROM user_favorite_cards WHERE user_id=$1", target_id)
+                await conn.execute("DELETE FROM user_favorite_words WHERE user_id=$1", target_id)
+                await conn.execute("UPDATE users SET selected_card_id=NULL WHERE user_id=$1", target_id)
+                result_text = (
+                    f"✅ User <code>{target_id}</code> ရဲ့ Harem အားလုံး ဖယ်ရှားပြီးပါပြီ။\n"
+                    f"🎴 Card IDs: {unique_count}\n"
+                    f"📦 Total Copies: {copy_count}"
+                )
+            else:
+                card_ids = list(dict.fromkeys(str(x).strip() for x in context.args[1:] if str(x).strip()))
+                if not card_ids:
+                    return await _safe_reply_text(msg, "❌ Card ID အနည်းဆုံးတစ်ခု ထည့်ပါ။")
+                owned_rows = await conn.fetch(
+                    "SELECT card_id, amount FROM user_cards WHERE user_id=$1 AND card_id=ANY($2::text[]) AND amount>0 FOR UPDATE",
+                    target_id, card_ids
+                )
+                if not owned_rows:
+                    return await _safe_reply_text(msg, "❌ အဲဒီ Card ID တွေကို User ရဲ့ Harem မှာ မတွေ့ပါ။")
+                owned_ids = [str(row["card_id"]) for row in owned_rows]
+                copy_count = sum(int(row["amount"] or 0) for row in owned_rows)
+                await conn.execute(
+                    "DELETE FROM user_cards WHERE user_id=$1 AND card_id=ANY($2::text[])",
+                    target_id, owned_ids
+                )
+                await conn.execute(
+                    "DELETE FROM user_favorite_cards WHERE user_id=$1 AND card_id=ANY($2::text[])",
+                    target_id, owned_ids
+                )
+                await conn.execute(
+                    "DELETE FROM user_favorite_words WHERE user_id=$1 AND card_id=ANY($2::text[])",
+                    target_id, owned_ids
+                )
+                await conn.execute(
+                    "UPDATE users SET selected_card_id=NULL WHERE user_id=$1 AND selected_card_id=ANY($2::text[])",
+                    target_id, owned_ids
+                )
+                result_text = (
+                    f"✅ User <code>{target_id}</code> ဆီက Card များ ဖယ်ရှားပြီးပါပြီ။\n"
+                    f"🆔 Removed IDs: <code>{', '.join(html.escape(x) for x in owned_ids)}</code>\n"
+                    f"📦 Removed Copies: {copy_count}"
+                )
+    return await _safe_reply_text(msg, result_text, parse_mode="HTML")
+
+
+@restricted_command
+async def transfer_harem_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Transfer every owned card and its copy count from one user to another."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or user.id != ADMIN_ID:
+        return
+    if len(context.args) != 3 or context.args[1].lower() != "give":
+        return await _safe_reply_text(
+            msg,
+            "အသုံးပြုပုံ: /tranharem [from_user_id] give [to_user_id]"
+        )
+    try:
+        from_id = int(context.args[0])
+        to_id = int(context.args[2])
+    except (TypeError, ValueError):
+        return await _safe_reply_text(msg, "❌ User ID နှစ်ခုလုံး မှန်ကန်စွာ ထည့်ပါ။")
+    if from_id == to_id:
+        return await _safe_reply_text(msg, "❌ User တစ်ယောက်တည်းဆီ Harem ပြန်လွှဲလို့မရပါ။")
+
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                "SELECT card_id, amount FROM user_cards WHERE user_id=$1 AND amount>0 FOR UPDATE",
+                from_id
+            )
+            if not rows:
+                return await _safe_reply_text(msg, "❌ ပထမ User မှာ လွှဲပြောင်းရန် Harem မရှိပါ။")
+
+            await conn.execute(
+                "INSERT INTO users(user_id, name, coins) VALUES($1, 'User', 1000) ON CONFLICT(user_id) DO NOTHING",
+                to_id
+            )
+            for row in rows:
+                await conn.execute(
+                    """INSERT INTO user_cards(user_id, card_id, amount)
+                       VALUES($1, $2, $3)
+                       ON CONFLICT(user_id, card_id)
+                       DO UPDATE SET amount=user_cards.amount + EXCLUDED.amount""",
+                    to_id, row["card_id"], int(row["amount"] or 0)
+                )
+
+            total_copies = sum(int(row["amount"] or 0) for row in rows)
+            unique_count = len(rows)
+            await conn.execute(
+                """UPDATE users AS dst
+                   SET selected_card_id=src.selected_card_id
+                   FROM users AS src
+                   WHERE src.user_id=$1 AND dst.user_id=$2
+                     AND dst.selected_card_id IS NULL""",
+                from_id, to_id
+            )
+            await conn.execute(
+                """INSERT INTO user_favorite_cards(user_id, card_id)
+                   SELECT $2, card_id FROM user_favorite_cards WHERE user_id=$1
+                   ON CONFLICT(user_id) DO NOTHING""",
+                from_id, to_id
+            )
+            await conn.execute(
+                """INSERT INTO user_favorite_words(user_id, trigger_word, bio_text, card_id)
+                   SELECT $2, trigger_word, bio_text, card_id
+                   FROM user_favorite_words WHERE user_id=$1
+                   ON CONFLICT(user_id) DO NOTHING""",
+                from_id, to_id
+            )
+            await conn.execute("DELETE FROM user_cards WHERE user_id=$1", from_id)
+            await conn.execute("DELETE FROM user_favorite_cards WHERE user_id=$1", from_id)
+            await conn.execute("DELETE FROM user_favorite_words WHERE user_id=$1", from_id)
+            await conn.execute("UPDATE users SET selected_card_id=NULL WHERE user_id=$1", from_id)
+
+    return await _safe_reply_text(
+        msg,
+        f"✅ Harem လွှဲပြောင်းမှု အောင်မြင်ပါတယ်။\n\n"
+        f"👤 From: <code>{from_id}</code>\n"
+        f"👤 Give: <code>{to_id}</code>\n"
+        f"🎴 Card IDs: {unique_count}\n"
+        f"📦 Total Copies: {total_copies}",
+        parse_mode="HTML"
     )
 
 
@@ -3557,7 +3761,7 @@ async def reveal_forwarded_spawn_in_dm(update: Update, context: ContextTypes.DEF
             drop.get("file_unique_id") == media_unique_id
             or card.get("file_unique_id") == media_unique_id
         )) or card.get("file_id") == media_file_id
-        if same_media and not drop.get("ended") and time.time() < float(drop.get("expires_at") or 0):
+        if same_media and time.time() - 86400 < float(drop.get("expires_at") or 0):
             if card_data is None or float(drop.get("expires_at") or 0) > float(card_data.get("_expires_at") or 0):
                 card_data = dict(card)
                 card_data["_expires_at"] = drop.get("expires_at")
@@ -3568,13 +3772,14 @@ async def reveal_forwarded_spawn_in_dm(update: Update, context: ContextTypes.DEF
             row = await conn.fetchrow(
                 """SELECT card_id,card_name AS name,card_type AS type,file_id,rarity,collection
                    FROM active_card_drops
-                   WHERE ended=FALSE AND expires_at>$1
+                   WHERE expires_at > $1 - 86400
                      AND (($2::TEXT IS NOT NULL AND file_unique_id=$2) OR file_id=$3)
                    ORDER BY expires_at DESC LIMIT 1""",
                 time.time(), media_unique_id, media_file_id
             )
         if row:
             card_data = dict(row)
+            card_data["_expires_at"] = card_data.get("expires_at")
     if not card_data:
         return
     name = str(card_data.get("name") or "").strip()
@@ -3585,7 +3790,14 @@ async def reveal_forwarded_spawn_in_dm(update: Update, context: ContextTypes.DEF
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("📋 Copy Name", copy_text=CopyTextButton(text=claim_command), style="success")
     ]])
-    await _safe_reply_text(msg, f"Use This - {display_command}", parse_mode="HTML", reply_markup=keyboard)
+    if time.time() < float(card_data.get("_expires_at") or 0):
+        await _safe_reply_text(msg, f"Use This - {display_command}", parse_mode="HTML", reply_markup=keyboard)
+    else:
+        await _safe_reply_text(
+            msg,
+            f"🎴 Card Name: <b>{html.escape(name)}</b>\n🆔 ID: <code>{html.escape(str(card_data.get('card_id') or ''))}</code>\n\n⌛ ဒီ Card ရဲ့ Catch Time ပြည့်သွားပါပြီ။",
+            parse_mode="HTML"
+        )
     raise ApplicationHandlerStop
 
 
@@ -4379,6 +4591,7 @@ async def render_kc_view(update_or_query, context: ContextTypes.DEFAULT_TYPE, pa
         owned_in_collection = collection_owned_counts.get(col_name, 0)
         total_in_collection = collection_total_counts.get(col_name, 0)
         content_blocks.append(f"🍀<b>{html.escape(clean_col_name)}</b> ({owned_in_collection}/{total_in_collection})")
+        content_blocks.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         for c in cards_in_col:
             r_emoji = get_rarity_emoji(c.get('rarity'))
             count_str = f"({c['amount']}x)" if c['amount'] > 1 else "(1x)"
@@ -7321,15 +7534,14 @@ DOT_COMMANDS = {
     "kfav": kfav_cmd, "kgift": kgift_cmd, "rngift": rngift_cmd,
     "card": card_detail_cmd, "knft": knft_cmd, "collection": collection_cmd, "ktop": ktop_cmd, "dailytop": dailytop_cmd,
     "kredeem": redeem_code_cmd, "kgtop": kgtop_cmd, "ksearch": ksearch_cmd,
-    "kclist": kclist_cmd, "cardlist": cardlist_cmd, "seelock": seelock_cmd,
+    "cardlist": cardlist_cmd, "seelock": seelock_cmd,
     "see": see_cmd, "send": send_group_prompt_cmd, "admin": admin_cmd, "subadmin": subadmin_cmd,
     "kcreset": kcreset_cmd, "glist": glist_cmd, "stats": stats_cmd,
     "broadcast": broadcast_cmd, "kac": admin_coin_cmd, "code": create_redeem_code_cmd,
     "k": reveal_spawn_name, "addadmin": addadmin_cmd, "unadmin": unadmin_cmd, "got": got_card_cmd,
-    "add": add_card_cmd, "edname": edname_cmd, "cll": cll_cmd, "ncll": ncll_cmd, "cad": cad_cmd, "unlock": unlock_card_cmd,
-    "lock": lock_card_cmd, "spw": spw_cmd, "tg": tg_start_cmd,
-    "stoptg": tg_stop_cmd, "del": del_card_cmd, "delfw": delfw_cmd, "sdelfw": sdelfw_cmd, "check": check_user_cmd,
-    "reset3x": reset3x_cmd, "fixcard": ttcard_cmd, "ttcard": ttcard_cmd,
+    "add": add_card_cmd, "edname": edname_cmd, "cll": cll_cmd, "ncll": ncll_cmd, "cad": cad_cmd,
+    "spw": spw_cmd, "tg": tg_start_cmd,
+    "stoptg": tg_stop_cmd, "del": del_card_cmd, "check": check_user_cmd,
     "mute": mute_cmd, "ban": ban_cmd, "nban": nban_cmd, "nunban": nunban_cmd, "nmute": nmute_cmd, "numute": numute_cmd, "umute": umute_cmd, "unban": unban_cmd,
 }
 
@@ -7661,13 +7873,16 @@ def main():
     app.add_handler(CommandHandler("ksearch", ksearch_cmd))
 
     # Admin Commands
-    app.add_handler(CommandHandler("kclist", kclist_cmd))
     app.add_handler(CommandHandler("cardlist", cardlist_cmd))
     app.add_handler(CommandHandler("seelock", seelock_cmd))
     app.add_handler(CommandHandler("see", see_cmd))
     app.add_handler(CommandHandler("send", send_group_prompt_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("dau", dau_cmd))
+    app.add_handler(CommandHandler("de", de_cmd))
+    app.add_handler(CommandHandler("tranharem", transfer_harem_cmd))
+    app.add_handler(CommandHandler("de", de_cmd))
+    app.add_handler(CommandHandler("tranharem", transfer_harem_cmd))
     app.add_handler(CommandHandler("subadmin", subadmin_cmd))
     app.add_handler(CommandHandler("kcreset", kcreset_cmd))
     app.add_handler(CommandHandler("glist", glist_cmd))
@@ -7684,8 +7899,6 @@ def main():
     app.add_handler(CommandHandler("cll", cll_cmd))
     app.add_handler(CommandHandler("ncll", ncll_cmd))
     app.add_handler(CommandHandler("cad", cad_cmd))
-    app.add_handler(CommandHandler("unlock", unlock_card_cmd))
-    app.add_handler(CommandHandler("lock", lock_card_cmd))
     app.add_handler(CommandHandler("spw", spw_cmd))
     app.add_handler(CommandHandler("spwg", spwg_cmd))
     app.add_handler(CommandHandler("bid", bid_cmd))
@@ -7694,12 +7907,7 @@ def main():
     app.add_handler(CommandHandler("tg", tg_start_cmd))
     app.add_handler(CommandHandler("stoptg", tg_stop_cmd))
     app.add_handler(CommandHandler("del", del_card_cmd))
-    app.add_handler(CommandHandler("delfw", delfw_cmd))
-    app.add_handler(CommandHandler("sdelfw", sdelfw_cmd))
     app.add_handler(CommandHandler("check", check_user_cmd))
-    app.add_handler(CommandHandler("reset3x", reset3x_cmd))
-    app.add_handler(CommandHandler("fixcard", ttcard_cmd))
-    app.add_handler(CommandHandler("ttcard", ttcard_cmd))  # Backward-compatible alias
 
     # Bot-level Moderation Commands
     app.add_handler(CommandHandler("mute", mute_cmd))
@@ -7713,9 +7921,7 @@ def main():
 
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(InlineQueryHandler(inline_query_handler))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), delfw_forward_handler), group=-4)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), reveal_forwarded_spawn_in_dm), group=-3)
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.PHOTO | filters.VIDEO), import_forwarded_card_log), group=1)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & (~filters.COMMAND), tg_bet_amount_handler), group=-1)
     app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND) & filters.Regex(r"^\.[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?(?:\s|$)"), dot_command_router), group=0)
     app.add_handler(MessageHandler(filters.ALL & (~filters.COMMAND), message_handler))
