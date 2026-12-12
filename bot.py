@@ -1928,6 +1928,46 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     return await _safe_reply_text(msg, "❌ Wrong character name. Try again!")
 
                 claim_date = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6, minutes=30)).date()
+                current_daily_count = await conn.fetchval(
+                    "SELECT count FROM daily_spawn_claims WHERE user_id=$1 AND claim_date=$2",
+                    user.id, claim_date
+                ) or 0
+                if int(current_daily_count) >= 32:
+                    return await _safe_reply_text(msg, "⛔ You have reached today's 32 character catch limit. Please wait until tomorrow.")
+
+                # Atomically reserve the drop before awarding the card.
+                # This prevents duplicate claims across multiple bot workers.
+                if drop_from_db:
+                    claimed = await conn.fetchrow(
+                        """UPDATE active_card_drops
+                           SET winner_id=$1, winner_name=$2, ended=TRUE
+                           WHERE chat_id=$3 AND message_id=$4
+                             AND winner_id IS NULL AND ended=FALSE AND expires_at>$5
+                           RETURNING message_id""",
+                        user.id, user.first_name, chat.id, drop['message_id'], now
+                    )
+                    if not claimed:
+                        current_drop = await conn.fetchrow(
+                            """SELECT winner_id, winner_name
+                               FROM active_card_drops
+                               WHERE chat_id=$1 AND message_id=$2""",
+                            chat.id, drop['message_id']
+                        )
+                        if current_drop and current_drop['winner_id'] is not None:
+                            winner_mention = get_mention(
+                                current_drop['winner_id'],
+                                current_drop['winner_name'] or 'Winner'
+                            )
+                            return await _safe_reply_text(
+                                msg,
+                                f"You're too late! {winner_mention} already picked up this card.🥀 Please try again next time💨",
+                                parse_mode='HTML'
+                            )
+                        return await _safe_reply_text(
+                            msg,
+                            "⌛ ဒီကဒ်ရဲ့ Catch Time ပြည့်သွားပါပြီ။ နောက်ကဒ်ကို စောင့်ပေးပါ။"
+                        )
+
                 daily_claim = await conn.fetchrow(
                     """INSERT INTO daily_spawn_claims (user_id, claim_date, count) VALUES ($1, $2, 1)
                        ON CONFLICT (user_id, claim_date)
@@ -1957,18 +1997,6 @@ async def _mm_cmd_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "SELECT amount FROM user_cards WHERE user_id = $1 AND card_id = $2",
                     user.id, drop['card_id']
                 ) or 1
-                if drop_from_db:
-                    claimed = await conn.fetchrow(
-                        """UPDATE active_card_drops
-                           SET winner_id=$1, winner_name=$2, ended=TRUE
-                           WHERE chat_id=$3 AND message_id=$4
-                             AND winner_id IS NULL AND ended=FALSE AND expires_at>$5
-                           RETURNING message_id""",
-                        user.id, user.first_name, chat.id, drop['message_id'], now
-                    )
-                    if not claimed:
-                        # Roll back the daily counter and card award if another claim won.
-                        raise RuntimeError("Character drop was already claimed or expired.")
         drop_id = drop['message_id']
         local_drop = active_card_drops.get(drop_id)
         if local_drop:
@@ -2096,19 +2124,7 @@ async def run_character_drop_timer(context: ContextTypes.DEFAULT_TYPE, msg_id: i
                 current['ended'] = True
                 expired = True
     if expired:
-        card = (drop or {}).get('card') or {}
-        rarity = get_rarity_display(card.get('rarity') or 'Ten')
-        card_name = html.escape(str(card.get('name') or 'Unknown'))
-        card_id = html.escape(str(card.get('card_id') or ''))
-        collection = html.escape(str(card.get('collection') or 'N/A'))
-        reveal_caption = (
-            "⌛ ကဒ်ကောက်သူမရှိလို့ အချိန်ပြည့်သွားပါပြီ။\n"
-            "🎴 ဒီတစ်ခေါက်ကျခဲ့တဲ့ ကဒ်ကတော့ —\n\n"
-            f"🍀 Name: {card_name}\n"
-            f"🆔 ID: <code>{card_id}</code>\n"
-            f"🌟 Rarity: {rarity}\n"
-            f"📚 Collection: {collection}"
-        )
+        reveal_caption = "🕰️ 𝗧𝗜𝗠𝗘 𝗢𝗨𝗧"
         try:
             if card.get('file_id') and card.get('type') == 'photo':
                 await context.bot.send_photo(
